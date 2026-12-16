@@ -63,7 +63,10 @@
         "AppImage",
         "deb"
       ],
-      "icon": "build/icon.png"
+      "icon": "build/icon.png",
+      "maintainer": "leganux <leganux@users.noreply.github.com>",
+      "syncDesktopName": true,
+      "synopsis": "Documentación y QA automáticos"
     },
     "win": {
       "target": [
@@ -77,5 +80,6 @@
       "allowToChangeInstallationDirectory": true
     },
     "artifactName": "Documentator-${version}-${os}-${arch}.${ext}"
-  }
+  },
+  "desktopName": "documentator.desktop"
 }
