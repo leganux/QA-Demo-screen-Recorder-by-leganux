@@ -12,7 +12,11 @@ const HOME_DIR = path.join(os.homedir(), '.documentator');
 const BROWSERS_DIR = path.join(HOME_DIR, 'browsers');
 
 // En Linux (AppImage) el sandbox de Chromium suele fallar sin permisos de root; la app solo carga su propia interfaz local.
-if (process.platform === 'linux') app.commandLine.appendSwitch('no-sandbox');
+if (process.platform === 'linux') {
+  app.commandLine.appendSwitch('no-sandbox');
+  // En varias distros/drivers (p. ej. Zorin) la composición por GPU deja la ventana en blanco o transparente.
+  if (process.env.DOCUMENTATOR_GPU !== '1') app.disableHardwareAcceleration();
+}
 
 process.env.DOCUMENTATOR_APP = '1';
 process.env.PLAYWRIGHT_BROWSERS_PATH = BROWSERS_DIR;
