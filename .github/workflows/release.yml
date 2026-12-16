@@ -1,10 +1,13 @@
 name: release
 
 # Publica un GitHub Release con instaladores para macOS, Windows y Linux (Ubuntu).
-#   Release:  npm version patch && git push --follow-tags     (o crea el tag vX.Y.Z a mano)
+#   Cada push a main: construye y publica un pre-release "vX.Y.Z-build.N" automáticamente.
+#   Release estable:  npm version patch && git push --follow-tags     (tag vX.Y.Z = versión de package.json)
 #   Prueba:   Actions → release → Run workflow (solo construye y sube los archivos, sin publicar)
 on:
   push:
+    branches: [main]
+    paths-ignore: ['**.md', '.gitignore']
     tags: ['v*']
   workflow_dispatch:
 
@@ -19,8 +22,8 @@ jobs:
         os: [macos-latest, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
@@ -44,7 +47,7 @@ jobs:
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: documentator-${{ runner.os }}
           if-no-files-found: error
@@ -57,10 +60,11 @@ jobs:
 
   publish:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
         with:
           path: dist
           merge-multiple: true
@@ -69,7 +73,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           ls -la dist
-          gh release create "$GITHUB_REF_NAME" dist/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "Documentator $GITHUB_REF_NAME" \
-            --generate-notes
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+              --title "Documentator $GITHUB_REF_NAME" --generate-notes
+          else
+            V="v$(node -p "require('./package.json').version")-build.$GITHUB_RUN_NUMBER"
+            gh release create "$V" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "Documentator $V" --prerelease --generate-notes
+          fi
