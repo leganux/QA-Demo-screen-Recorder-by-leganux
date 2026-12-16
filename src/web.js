@@ -2,6 +2,9 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const { spawn } = require('child_process');
+const config = require('./config');
+const { slugify } = require('./project');
+const userConfig = require('./user-config');
 
 const HOST = process.env.WEB_HOST || '127.0.0.1';
 const PORT = Number.parseInt(process.env.WEB_PORT || '8787', 10);
@@ -15,7 +18,19 @@ const state = {
   pid: null,
   logs: [],
   process: null,
-  lastRunArgs: null
+  lastRunArgs: null,
+  projectSlug: '',
+  humanReason: '',
+  mode: 'agent'
+};
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.webm': 'video/webm',
+  '.json': 'application/json; charset=utf-8',
+  '.log': 'text/plain; charset=utf-8'
 };
 
 function nowIso() {
@@ -73,26 +88,39 @@ function parseBoolean(value, fallback = false) {
   return fallback;
 }
 
+function isActive() {
+  return Boolean(state.process) && (state.status === 'running' || state.status === 'waiting_human');
+}
+
 function ensureNotRunning() {
-  return !(state.process && state.status === 'running');
+  return !isActive();
 }
 
 function buildArgs(payload) {
   const args = [];
 
+  const project = String(payload.project || '').trim();
   const url = String(payload.url || '').trim();
   const prompt = String(payload.prompt || '').trim();
 
-  if (!url) {
-    throw new Error('La URL es requerida');
+  if (!project) {
+    throw new Error('El nombre del proyecto es requerido');
   }
 
-  if (!prompt) {
+  // Si el proyecto ya existe y no se envía URL, la app retoma la última URL visitada.
+  if (!url && !fs.existsSync(path.join(config.projectsDir, slugify(project), 'project.json'))) {
+    throw new Error('La URL es requerida para un proyecto nuevo');
+  }
+
+  const mode = String(payload.mode || 'agent').toLowerCase() === 'manual' ? 'manual' : 'agent';
+  if (mode === 'agent' && !prompt) {
     throw new Error('El prompt es requerido');
   }
 
-  args.push('--url', url);
-  args.push('--prompt', prompt);
+  args.push('--project', project);
+  if (url) args.push('--url', url);
+  args.push(`--mode=${mode}`);
+  if (prompt) args.push('--prompt', prompt);
 
   if (parseBoolean(payload.clearCache, false)) {
     args.push('--clear-cache=true');
@@ -119,6 +147,9 @@ function startRun(payload) {
   state.startedAt = nowIso();
   state.finishedAt = '';
   state.lastRunArgs = args;
+  state.projectSlug = slugify(payload.project);
+  state.humanReason = '';
+  state.mode = args.includes('--mode=manual') ? 'manual' : 'agent';
   setStatus('running');
 
   appendLog(`[Web] Iniciando ejecución CLI con args: ${args.join(' ')}`);
@@ -126,8 +157,9 @@ function startRun(payload) {
   const child = spawn(process.execPath, [path.join(__dirname, 'app.js'), ...args], {
     cwd: process.cwd(),
     env: process.env,
-    stdio: ['ignore', 'pipe', 'pipe']
+    stdio: ['pipe', 'pipe', 'pipe']
   });
+  child.stdin.on('error', () => {});
 
   state.process = child;
   state.pid = child.pid;
@@ -137,7 +169,16 @@ function startRun(payload) {
       .split(/\r?\n/)
       .map((line) => line.trimEnd())
       .filter(Boolean)
-      .forEach((line) => appendLog(`[STDOUT] ${line}`));
+      .forEach((line) => {
+        appendLog(`[STDOUT] ${line}`);
+        if (line.startsWith('[HUMAN_NEEDED]')) {
+          state.humanReason = line.replace('[HUMAN_NEEDED]', '').trim();
+          setStatus('waiting_human');
+        } else if (line.startsWith('[HUMAN_RESUMED]') && state.status === 'waiting_human') {
+          state.humanReason = '';
+          setStatus('running');
+        }
+      });
   });
 
   child.stderr.on('data', (chunk) => {
@@ -182,13 +223,90 @@ function startRun(payload) {
 }
 
 function stopRun() {
-  if (!state.process || state.status !== 'running') {
+  if (!isActive()) {
     return { ok: false, message: 'No hay ejecución activa' };
   }
 
-  appendLog('[Web] Solicitud de detención recibida. Enviando SIGTERM...');
-  state.process.kill('SIGTERM');
+  // SIGTERM = cierre ordenado: la app guarda sesión, videos y documentación antes de salir.
+  appendLog('[Web] Solicitud de detención recibida. Enviando SIGTERM (cierre ordenado)...');
+  const child = state.process;
+  child.kill('SIGTERM');
+  setTimeout(() => {
+    if (state.process === child) {
+      appendLog('[Web] El proceso no terminó a tiempo; forzando cierre.');
+      child.kill('SIGKILL');
+    }
+  }, 30000);
   return { ok: true, message: 'Se solicitó detener la ejecución' };
+}
+
+function sendToChild(text) {
+  if (!state.process || !state.process.stdin.writable) {
+    return { ok: false, message: 'No hay ejecución activa' };
+  }
+  state.process.stdin.write(`${text.replace(/[\r\n]+/g, ' ')}\n`);
+  return { ok: true };
+}
+
+function resumeRun(hint) {
+  if (state.status !== 'waiting_human') {
+    return { ok: false, message: 'El agente no está esperando intervención humana' };
+  }
+  appendLog(`[Web] Usuario pulsó continuar${hint ? ` con indicación: ${hint}` : ''}.`);
+  return sendToChild(hint || '');
+}
+
+function addNote(text) {
+  if (state.mode !== 'manual' || !isActive()) return { ok: false, message: 'Solo disponible durante una grabación manual' };
+  const clean = String(text || '').trim();
+  if (!clean) return { ok: false, message: 'La nota está vacía' };
+  appendLog(`[Web] Nota agregada: ${clean}`);
+  return sendToChild(/^(q|quit|salir|exit|terminar|fin)$/i.test(clean) ? `${clean}.` : clean);
+}
+
+function finishRun() {
+  if (state.status !== 'waiting_human' && !(state.mode === 'manual' && isActive())) {
+    return { ok: false, message: 'No hay nada que terminar en este momento' };
+  }
+  appendLog('[Web] Usuario pidió terminar y guardar.');
+  return sendToChild('q');
+}
+
+async function serveProjectFile(req, res, pathname) {
+  const root = path.resolve(config.projectsDir);
+  const target = path.resolve(root, decodeURIComponent(pathname.replace(/^\/projects\//, '')));
+  if (target !== root && !target.startsWith(root + path.sep)) {
+    return sendJson(res, 403, { ok: false, error: 'Forbidden' });
+  }
+  // La sesión contiene cookies: nunca se sirve.
+  if (/(^|[\\/])(session|storage-state\.json)([\\/]|$)/.test(path.relative(root, target))) {
+    return sendJson(res, 403, { ok: false, error: 'Forbidden' });
+  }
+  try {
+    const stat = await fs.promises.stat(target);
+    const type = MIME[path.extname(target).toLowerCase()] || 'application/octet-stream';
+    const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
+    if (range && stat.size) {
+      // Los navegadores necesitan Range para reproducir/buscar en video.
+      let start = range[1] === '' ? Math.max(stat.size - Number(range[2]), 0) : Number(range[1]);
+      let end = range[1] === '' || range[2] === '' ? stat.size - 1 : Math.min(Number(range[2]), stat.size - 1);
+      if (start > end || start >= stat.size) {
+        res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` });
+        return res.end();
+      }
+      res.writeHead(206, {
+        'Content-Type': type,
+        'Accept-Ranges': 'bytes',
+        'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+        'Content-Length': end - start + 1
+      });
+      return fs.createReadStream(target, { start, end }).pipe(res);
+    }
+    res.writeHead(200, { 'Content-Type': type, 'Accept-Ranges': 'bytes', 'Content-Length': stat.size });
+    return fs.createReadStream(target).pipe(res);
+  } catch {
+    return sendJson(res, 404, { ok: false, error: 'Not found' });
+  }
 }
 
 function getPublicState() {
@@ -198,7 +316,12 @@ function getPublicState() {
     finishedAt: state.finishedAt,
     pid: state.pid,
     logs: state.logs,
-    lastRunArgs: state.lastRunArgs || []
+    lastRunArgs: state.lastRunArgs || [],
+    mode: state.mode,
+    appMode: userConfig.isAppMode(),
+    projectSlug: state.projectSlug,
+    humanReason: state.humanReason,
+    docsUrl: state.projectSlug ? `/projects/${state.projectSlug}/docs/index.html` : ''
   };
 }
 
@@ -215,6 +338,19 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, getPublicState());
   }
 
+  if (requestUrl.pathname === '/api/app-config') {
+    if (!userConfig.isAppMode()) return sendJson(res, 404, { ok: false, error: 'Solo disponible en la versión app' });
+    if (method === 'GET') return sendJson(res, 200, { ok: true, ...userConfig.getPublicConfig() });
+    if (method === 'POST') {
+      try {
+        const raw = await readRequestBody(req);
+        return sendJson(res, 200, { ok: true, ...userConfig.saveUserConfig(raw ? JSON.parse(raw) : {}) });
+      } catch (error) {
+        return sendJson(res, 400, { ok: false, error: error.message });
+      }
+    }
+  }
+
   if (method === 'POST' && requestUrl.pathname === '/api/run') {
     try {
       const raw = await readRequestBody(req);
@@ -224,6 +360,39 @@ const server = http.createServer(async (req, res) => {
     } catch (error) {
       return sendJson(res, 400, { ok: false, error: error.message });
     }
+  }
+
+  if (method === 'GET' && requestUrl.pathname.startsWith('/projects/')) {
+    return serveProjectFile(req, res, requestUrl.pathname);
+  }
+
+  if (method === 'POST' && requestUrl.pathname === '/api/continue') {
+    const raw = await readRequestBody(req).catch(() => '');
+    let hint = '';
+    try {
+      hint = String(JSON.parse(raw || '{}').hint || '').trim();
+    } catch {
+      hint = '';
+    }
+    const result = resumeRun(hint);
+    return sendJson(res, result.ok ? 200 : 409, result);
+  }
+
+  if (method === 'POST' && requestUrl.pathname === '/api/note') {
+    const raw = await readRequestBody(req).catch(() => '');
+    let text = '';
+    try {
+      text = String(JSON.parse(raw || '{}').text || '');
+    } catch {
+      text = '';
+    }
+    const result = addNote(text);
+    return sendJson(res, result.ok ? 200 : 409, result);
+  }
+
+  if (method === 'POST' && requestUrl.pathname === '/api/finish') {
+    const result = finishRun();
+    return sendJson(res, result.ok ? 200 : 409, result);
   }
 
   if (method === 'POST' && requestUrl.pathname === '/api/stop') {
@@ -239,3 +408,29 @@ server.listen(PORT, HOST, () => {
   console.log(`[WebUI] Interfaz lista en: http://${HOST}:${PORT}`);
   console.log('[WebUI] Esta interfaz NO reemplaza la consola; puedes seguir usando npm run start');
 });
+
+// Cierre ordenado del servidor: si hay una grabación/ejecución en curso se le pide que
+// guarde sesión, video y documentación antes de salir (útil al cerrar la app de escritorio).
+let shuttingDown = false;
+function shutdown() {
+  if (shuttingDown) return process.exit(130);
+  shuttingDown = true;
+  const child = state.process;
+  server.close();
+  if (!child) return process.exit(0);
+  console.log('[WebUI] Cerrando: guardando la ejecución en curso...');
+  child.once('close', () => process.exit(0));
+  try {
+    child.kill('SIGTERM');
+  } catch {
+    process.exit(0);
+  }
+  setTimeout(() => {
+    try {
+      child.kill('SIGKILL');
+    } catch {}
+    process.exit(0);
+  }, 30000).unref();
+}
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);

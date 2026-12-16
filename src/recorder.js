@@ -1,54 +1,46 @@
 const fs = require('fs');
 const path = require('path');
-const { ensureDir, timestampForFilename } = require('./utils');
+const { timestampForFilename } = require('./utils');
 
-async function prepareDirectories(outputDir, screenshotDir, sessionDir, logsDir) {
-  console.log(`[Recorder] Asegurando directorio de video: ${outputDir}`);
-  await ensureDir(outputDir);
-  console.log(`[Recorder] Asegurando directorio de screenshots: ${screenshotDir}`);
-  await ensureDir(screenshotDir);
-  if (sessionDir) {
-    console.log(`[Recorder] Asegurando directorio de sesión: ${sessionDir}`);
-    await ensureDir(sessionDir);
-  }
-  if (logsDir) {
-    console.log(`[Recorder] Asegurando directorio de logs: ${logsDir}`);
-    await ensureDir(logsDir);
-  }
-}
-
-async function finalizeVideo(rawVideoPath, outputDir, prefix = 'tutorial') {
-  if (!rawVideoPath) {
-    console.warn('[Recorder] No hay ruta de video temporal para finalizar.');
-    return '';
-  }
-
-  console.log(`[Recorder] Preparando video final desde temporal: ${rawVideoPath}`);
-  await ensureDir(outputDir);
-  const finalName = `${prefix}-${timestampForFilename()}.webm`;
-  const finalPath = path.join(outputDir, finalName);
-  console.log(`[Recorder] Ruta objetivo de video final: ${finalPath}`);
-
+async function moveFile(from, to) {
   try {
-    await fs.promises.rename(rawVideoPath, finalPath);
-    console.log('[Recorder] Video movido con rename().');
+    await fs.promises.rename(from, to);
   } catch (error) {
     if (error && error.code === 'EXDEV') {
-      console.warn('[Recorder] rename() no disponible entre volúmenes, usando copy+unlink...');
-      await fs.promises.copyFile(rawVideoPath, finalPath);
-      await fs.promises.unlink(rawVideoPath);
-      console.log('[Recorder] Video copiado y archivo temporal eliminado.');
+      await fs.promises.copyFile(from, to);
+      await fs.promises.unlink(from);
     } else {
       throw error;
     }
   }
-
-  console.log(`[Recorder] Video final listo: ${finalPath}`);
-
-  return finalPath;
 }
 
-module.exports = {
-  prepareDirectories,
-  finalizeVideo
-};
+/**
+ * Renombra los videos crudos de Playwright (nombres aleatorios) a nombres legibles
+ * dentro de la carpeta de videos del proyecto. Descarta videos vacíos (pestañas en blanco).
+ */
+async function finalizeVideos(rawPaths, videosDir, prefix = 'sesion') {
+  const stamp = timestampForFilename();
+  const finals = [];
+  let index = 0;
+
+  for (const raw of rawPaths) {
+    if (!raw || !fs.existsSync(raw)) continue;
+    const { size } = await fs.promises.stat(raw);
+    if (size < 2048) {
+      await fs.promises.unlink(raw).catch(() => {});
+      continue;
+    }
+
+    index += 1;
+    const suffix = rawPaths.length > 1 ? `-${index}` : '';
+    const finalPath = path.join(videosDir, `${prefix}-${stamp}${suffix}.webm`);
+    await moveFile(raw, finalPath);
+    console.log(`[Recorder] Video guardado: ${finalPath}`);
+    finals.push(finalPath);
+  }
+
+  return finals;
+}
+
+module.exports = { finalizeVideos };

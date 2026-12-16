@@ -150,6 +150,23 @@
       border-color: #1f5940;
     }
 
+    .pill.waiting_human {
+      color: #111;
+      background: var(--warn);
+      border-color: var(--warn);
+      font-weight: 700;
+    }
+
+    .human-box {
+      display: none;
+      border: 2px solid var(--warn);
+      background: #2a2108;
+    }
+
+    .human-box.show {
+      display: block;
+    }
+
     .pill.error,
     .pill.stopped {
       color: var(--err);
@@ -179,22 +196,62 @@
 <body>
   <main class="wrap">
     <section class="panel">
-      <h1>Browser Agent Recorder · Interfaz Web</h1>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px">
+        <h1 style="margin:0">Documentator · Interfaz Web</h1>
+        <button type="button" class="secondary" id="settings-btn" style="display:none">⚙ Configuración</button>
+      </div>
       <p class="hint">URL provisional local para usar esta UI: <strong id="provisional-url">(cargando...)</strong></p>
       <p class="hint">La versión CLI se mantiene: puedes seguir usando <code>npm run start</code>.</p>
+    </section>
+
+    <section class="panel human-box" id="human-box">
+      <h2 style="color:var(--warn)">⏸ Se necesita intervención humana</h2>
+      <p id="human-reason" style="margin:0 0 10px"></p>
+      <p class="hint">Resuélvelo en la ventana del navegador (CAPTCHA, código, login...) y luego pulsa continuar. El navegador no se cierra mientras esperas.</p>
+      <label for="human-hint">Indicación opcional para la IA</label>
+      <input id="human-hint" placeholder="Ej: ya inicié sesión, continúa con el formulario" />
+      <div class="actions" style="margin-top:10px">
+        <button type="button" id="continue-btn">Continuar</button>
+        <button type="button" class="secondary" id="finish-btn">Terminar y guardar</button>
+      </div>
+    </section>
+
+    <section class="panel human-box" id="manual-box" style="border-color:var(--ok);background:#0d2a1f">
+      <h2 style="color:var(--ok)">🎥 Grabando en modo manual</h2>
+      <p class="hint">Usa el sitio en la ventana del navegador: cada acción se documenta con captura, y los errores de consola/red se anotan. Cierra la ventana o pulsa terminar para generar la documentación.</p>
+      <label for="note-input">Agregar una nota a la documentación (opcional)</label>
+      <input id="note-input" placeholder="Ej: aquí el sistema tarda en responder" />
+      <div class="actions" style="margin-top:10px">
+        <button type="button" class="secondary" id="note-btn">Agregar nota</button>
+        <button type="button" id="finish-manual-btn">Terminar y guardar</button>
+      </div>
     </section>
 
     <section class="panel">
       <h2>Configuración de ejecución</h2>
       <form id="run-form" class="grid">
         <div class="full">
-          <label for="url">URL objetivo</label>
-          <input id="url" name="url" type="url" placeholder="https://mi-sistema.com" required />
+          <label for="mode">Modo de ejecución</label>
+          <select id="mode" name="mode">
+            <option value="agent" selected>Agente IA — la IA maneja el sitio y documenta</option>
+            <option value="manual">Manual — tú usas el sitio, la app documenta (capturas, errores, video)</option>
+          </select>
+        </div>
+
+        <div>
+          <label for="project">Nombre del proyecto</label>
+          <input id="project" name="project" placeholder="Mi sistema" required />
+          <div class="hint">Mismo nombre = retoma la sesión (cookies) y la última URL.</div>
+        </div>
+
+        <div>
+          <label for="url">URL (opcional si el proyecto ya existe)</label>
+          <input id="url" name="url" type="url" placeholder="https://mi-sistema.com" />
         </div>
 
         <div class="full">
-          <label for="prompt">Prompt / objetivo</label>
-          <textarea id="prompt" name="prompt" placeholder="Ej: Registra una persona demo" required></textarea>
+          <label for="prompt" id="prompt-label">Prompt / objetivo</label>
+          <textarea id="prompt" name="prompt" placeholder="Ej: Registra una persona demo"></textarea>
         </div>
 
         <div>
@@ -240,9 +297,23 @@
         <span id="finished-label">fin: -</span>
       </div>
       <div class="hint" id="args-label" style="margin-top:8px">args: -</div>
+      <div class="hint" style="margin-top:8px"><a id="docs-link" href="#" target="_blank" style="color:var(--accent)" hidden>📄 Ver documentación del proyecto</a></div>
       <div class="logs" id="logs-box"></div>
     </section>
   </main>
+
+  <dialog id="settings-dialog" style="background:var(--panel);color:inherit;border:1px solid #2a3558;border-radius:12px;padding:20px;max-width:560px;width:92%">
+    <h2 style="margin-top:0">⚙ Configuración</h2>
+    <p class="hint" id="settings-path"></p>
+    <form id="settings-form" method="dialog">
+      <div id="settings-fields" style="max-height:55vh;overflow:auto;padding-right:6px"></div>
+      <p id="settings-msg" class="hint"></p>
+      <div class="actions" style="margin-top:10px">
+        <button type="submit" id="settings-save">Guardar</button>
+        <button type="button" class="secondary" id="settings-close">Cerrar</button>
+      </div>
+    </form>
+  </dialog>
 
   <script>
     const form = document.getElementById('run-form');
@@ -255,12 +326,84 @@
     const finishedLabel = document.getElementById('finished-label');
     const argsLabel = document.getElementById('args-label');
     const provisionalUrl = document.getElementById('provisional-url');
+    const humanBox = document.getElementById('human-box');
+    const humanReason = document.getElementById('human-reason');
+    const humanHint = document.getElementById('human-hint');
+    const continueBtn = document.getElementById('continue-btn');
+    const finishBtn = document.getElementById('finish-btn');
+    const docsLink = document.getElementById('docs-link');
+    const manualBox = document.getElementById('manual-box');
+    const modeSel = document.getElementById('mode');
+    const promptLabel = document.getElementById('prompt-label');
+    const promptArea = document.getElementById('prompt');
+    const noteInput = document.getElementById('note-input');
+
+    function syncMode() {
+      const manual = modeSel.value === 'manual';
+      promptLabel.textContent = manual ? 'Descripción de la sesión (opcional)' : 'Prompt / objetivo';
+      promptArea.required = !manual;
+    }
+    modeSel.addEventListener('change', syncMode);
+    syncMode();
 
     provisionalUrl.textContent = window.location.href;
+
+    const settingsBtn = document.getElementById('settings-btn');
+    const settingsDialog = document.getElementById('settings-dialog');
+    const settingsFields = document.getElementById('settings-fields');
+    const settingsMsg = document.getElementById('settings-msg');
+    let settingsCfg = null;
+
+    settingsBtn.addEventListener('click', async () => {
+      settingsMsg.textContent = '';
+      const res = await fetch('/api/app-config');
+      settingsCfg = await res.json();
+      document.getElementById('settings-path').textContent = `Se guarda en: ${settingsCfg.path}`;
+      settingsFields.innerHTML = '';
+      for (const f of settingsCfg.fields) {
+        const wrap = document.createElement('div');
+        wrap.style.marginBottom = '10px';
+        const label = document.createElement('label');
+        label.textContent = f.label;
+        label.htmlFor = `cfg-${f.key}`;
+        let input;
+        if (f.type === 'boolean') {
+          input = document.createElement('select');
+          for (const [v, t] of [['', `Por defecto (${f.def})`], ['true', 'Sí'], ['false', 'No']]) input.add(new Option(t, v));
+        } else {
+          input = document.createElement('input');
+          input.type = f.secret ? 'password' : f.type === 'number' ? 'number' : 'text';
+          input.placeholder = f.secret ? (f.isSet ? '•••••• (guardada; deja vacío para conservarla)' : '') : f.def;
+          input.autocomplete = 'off';
+        }
+        input.id = `cfg-${f.key}`;
+        input.dataset.key = f.key;
+        input.value = f.value;
+        wrap.append(label, input);
+        if (f.help) {
+          const h = document.createElement('div');
+          h.className = 'hint';
+          h.textContent = f.help;
+          wrap.append(h);
+        }
+        settingsFields.append(wrap);
+      }
+      settingsDialog.showModal();
+    });
+    document.getElementById('settings-close').addEventListener('click', () => settingsDialog.close());
+    document.getElementById('settings-form').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const body = {};
+      settingsFields.querySelectorAll('[data-key]').forEach((el) => (body[el.dataset.key] = el.value));
+      const res = await fetch('/api/app-config', { method: 'POST', body: JSON.stringify(body) });
+      const data = await res.json();
+      settingsMsg.textContent = data.ok ? '✅ Guardado. Se aplica a la siguiente ejecución.' : `❌ ${data.error}`;
+    });
 
     async function fetchStatus() {
       const res = await fetch('/api/status');
       const data = await res.json();
+      settingsBtn.style.display = data.appMode ? '' : 'none';
 
       statusPill.className = `pill ${data.status || ''}`;
       statusPill.textContent = `status: ${data.status || '-'}`;
@@ -268,6 +411,15 @@
       startedLabel.textContent = `inicio: ${data.startedAt || '-'}`;
       finishedLabel.textContent = `fin: ${data.finishedAt || '-'}`;
       argsLabel.textContent = `args: ${(data.lastRunArgs || []).join(' ') || '-'}`;
+
+      const waiting = data.status === 'waiting_human';
+      humanBox.classList.toggle('show', waiting);
+      manualBox.classList.toggle('show', data.mode === 'manual' && (data.status === 'running' || waiting));
+      humanReason.textContent = waiting ? data.humanReason : '';
+      if (data.docsUrl) {
+        docsLink.href = data.docsUrl;
+        docsLink.hidden = false;
+      }
 
       logsBox.textContent = (data.logs || []).join('\n');
       logsBox.scrollTop = logsBox.scrollHeight;
@@ -302,6 +454,43 @@
     stopBtn.addEventListener('click', async () => {
       try {
         await postJson('/api/stop');
+        await fetchStatus();
+      } catch (error) {
+        alert(error.message);
+      }
+    });
+
+    continueBtn.addEventListener('click', async () => {
+      try {
+        await postJson('/api/continue', { hint: humanHint.value });
+        humanHint.value = '';
+        await fetchStatus();
+      } catch (error) {
+        alert(error.message);
+      }
+    });
+
+    finishBtn.addEventListener('click', async () => {
+      try {
+        await postJson('/api/finish');
+        await fetchStatus();
+      } catch (error) {
+        alert(error.message);
+      }
+    });
+
+    document.getElementById('note-btn').addEventListener('click', async () => {
+      try {
+        await postJson('/api/note', { text: noteInput.value });
+        noteInput.value = '';
+      } catch (error) {
+        alert(error.message);
+      }
+    });
+
+    document.getElementById('finish-manual-btn').addEventListener('click', async () => {
+      try {
+        await postJson('/api/finish');
         await fetchStatus();
       } catch (error) {
         alert(error.message);

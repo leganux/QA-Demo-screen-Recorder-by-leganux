@@ -1,7 +1,11 @@
 const path = require('path');
 const dotenv = require('dotenv');
 
-dotenv.config();
+if (process.env.DOCUMENTATOR_APP === '1') {
+  require('./user-config').loadUserConfig();
+} else {
+  dotenv.config();
+}
 
 function toInt(value, fallback) {
   const parsed = Number.parseInt(value, 10);
@@ -21,10 +25,13 @@ const config = {
   openAIBaseUrl: process.env.OPENAI_BASE_URL || '',
   aiModel: process.env.AI_MODEL || 'gpt-4o-mini',
   maxSteps: toInt(process.env.MAX_STEPS, 30),
-  outputDir: path.resolve(process.cwd(), process.env.OUTPUT_DIR || './videos'),
-  screenshotDir: path.resolve(process.cwd(), process.env.SCREENSHOT_DIR || './screenshots'),
-  sessionDir: path.resolve(process.cwd(), process.env.SESSION_DIR || './.session-data'),
-  logsDir: path.resolve(process.cwd(), process.env.LOG_DIR || './logs'),
+  // Cada proyecto vive en <projectsDir>/<slug>/ con su sesión, videos, capturas, logs y documentación.
+  projectsDir: path.resolve(process.cwd(), process.env.PROJECTS_DIR || './projects'),
+  headless: toBool(process.env.HEADLESS, false),
+  // Si es true, intenta cerrar popups/modales automáticamente antes de cada paso (puede estorbar a la IA).
+  autoClosePopups: toBool(process.env.AUTO_CLOSE_POPUPS, false),
+  // Errores seguidos antes de pausar y pedir ayuda humana.
+  maxConsecutiveErrors: toInt(process.env.MAX_CONSECUTIVE_ERRORS, 3),
   viewport: {
     width: toInt(process.env.VIEWPORT_WIDTH, 1366),
     height: toInt(process.env.VIEWPORT_HEIGHT, 768)

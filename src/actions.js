@@ -14,22 +14,22 @@ const ACTIONS = {
   GOTO: 'goto',
   FINISH: 'finish',
   FAIL: 'fail',
-  UPLOAD: 'upload'
+  UPLOAD: 'upload',
+  ASK_HUMAN: 'ask_human'
 };
 
-const CAPTCHA_WAIT_MS = 10000;
 const VISUAL_CURSOR_ID = '__browser_agent_visual_cursor__';
 const mouseState = new WeakMap();
 
 async function detectCaptcha(page) {
+  // Se ignora el badge flotante de reCAPTCHA v3 (siempre visible, no requiere acción humana).
   const captchaSelectors = [
-    'iframe[src*="recaptcha"]',
+    'iframe[src*="recaptcha"]:not([src*="anchor"][style*="display: none"])',
     'iframe[src*="hcaptcha"]',
-    'iframe[title*="captcha"]',
-    '[id*="captcha"]',
-    '[class*="captcha"]',
-    'textarea[name="g-recaptcha-response"]',
-    'textarea[name="h-captcha-response"]'
+    'iframe[src*="challenges.cloudflare.com"]',
+    'iframe[title*="captcha" i]',
+    '[id*="captcha" i]:not(.grecaptcha-badge):not(textarea)',
+    '[class*="captcha" i]:not(.grecaptcha-badge):not(.grecaptcha-logo):not(textarea)'
   ];
 
   for (const selector of captchaSelectors) {
@@ -37,21 +37,21 @@ async function detectCaptcha(page) {
     const count = await locator.count().catch(() => 0);
     if (count === 0) continue;
 
-    const visible = await locator.isVisible().catch(() => true);
-    if (visible) {
+    const visible = await locator.isVisible().catch(() => false);
+    if (!visible) continue;
+
+    const box = await locator.boundingBox().catch(() => null);
+    // Un reto real ocupa espacio; los pixeles/badges de 1x1 o muy pequeños no cuentan.
+    if (box && box.width >= 60 && box.height >= 30) {
       return true;
     }
   }
 
   const captchaText = page
-    .getByText(/captcha|no soy un robot|i am not a robot|verify you are human|verifica que eres humano/i)
+    .getByText(/no soy un robot|i am not a robot|i'm not a robot|verify you are human|verifica que eres humano|resuelve el captcha|solve the captcha/i)
     .first();
-  const textCount = await captchaText.count().catch(() => 0);
-  if (textCount > 0) {
-    const textVisible = await captchaText.isVisible().catch(() => true);
-    if (textVisible) {
-      return true;
-    }
+  if ((await captchaText.count().catch(() => 0)) > 0 && (await captchaText.isVisible().catch(() => false))) {
+    return true;
   }
 
   return false;
@@ -208,18 +208,22 @@ function extractTextSearchHint(selector) {
 }
 
 async function firstExistingLocator(candidates = []) {
+  // Prefiere la primera coincidencia VISIBLE (muchos sitios tienen botones iguales ocultos antes del real).
+  let hiddenFallback = null;
   for (const locator of candidates) {
     if (!locator) continue;
     try {
       const count = await locator.count();
-      if (count > 0) {
-        return locator.first();
+      for (let i = 0; i < Math.min(count, 12); i += 1) {
+        const item = locator.nth(i);
+        if (await item.isVisible().catch(() => false)) return item;
       }
+      if (count > 0 && !hiddenFallback) hiddenFallback = locator.first();
     } catch {
       // Ignore invalid locators and continue.
     }
   }
-  return null;
+  return hiddenFallback;
 }
 
 function buildCheerioSelectorHint($element) {
@@ -314,7 +318,9 @@ async function resolveSelector(page, selector) {
     ]);
   }
 
-  const cssLocator = await firstExistingLocator([page.locator(raw)]);
+  // jQuery-style :contains('x') no existe en Playwright; su equivalente es :has-text("x").
+  const cssSelector = raw.replace(/:contains\((['"])(.*?)\1\)/g, ':has-text("$2")');
+  const cssLocator = await firstExistingLocator([page.locator(cssSelector)]);
   if (cssLocator) return cssLocator;
 
   const genericText = extractTextSearchHint(raw);
@@ -336,7 +342,12 @@ async function resolveSelector(page, selector) {
   return resolveWithCheerioFallback(page, raw);
 }
 
+const pagesWithDialogHandler = new WeakSet();
+
 async function setupDialogHandler(page) {
+  if (pagesWithDialogHandler.has(page)) return;
+  pagesWithDialogHandler.add(page);
+
   page.on('dialog', async (dialog) => {
     try {
       console.log(`[Dialog] ${dialog.type()}: ${dialog.message()}`);
@@ -348,34 +359,27 @@ async function setupDialogHandler(page) {
 }
 
 async function handleTransientUi(page) {
-  const captchaDetected = await detectCaptcha(page);
-  if (captchaDetected) {
-    console.warn(
-      `[Captcha] Se detectó CAPTCHA. Pausando ${CAPTCHA_WAIT_MS / 1000}s para resolución manual por humano...`
-    );
-    await page.waitForTimeout(CAPTCHA_WAIT_MS).catch(() => {});
-    console.log('[Captcha] Ventana manual finalizada. Reanudando flujo automatizado...');
-  }
+  // El CAPTCHA ya no se maneja aquí: lo detecta el agente y pausa hasta que el usuario pulse continuar.
+  if (config.autoClosePopups) {
+    const closeCandidates = [
+      'button:has-text("Cerrar")',
+      'button:has-text("Entendido")',
+      'button:has-text("Close")',
+      '[aria-label="Close"]',
+      '[aria-label="Cerrar"]',
+      '.modal button.close'
+    ];
 
-  const closeCandidates = [
-    'button:has-text("Aceptar")',
-    'button:has-text("Cerrar")',
-    'button:has-text("Entendido")',
-    'button:has-text("Close")',
-    '[aria-label="Close"]',
-    '[aria-label="Cerrar"]',
-    '.modal button.close'
-  ];
-
-  for (const candidate of closeCandidates) {
-    const locator = page.locator(candidate).first();
-    try {
-      if ((await locator.count()) > 0 && (await locator.isVisible())) {
-        await locator.click({ timeout: 1000 });
-        await page.waitForTimeout(200);
+    for (const candidate of closeCandidates) {
+      const locator = page.locator(candidate).first();
+      try {
+        if ((await locator.count()) > 0 && (await locator.isVisible())) {
+          await locator.click({ timeout: 1000 });
+          await page.waitForTimeout(200);
+        }
+      } catch {
+        // Ignore if not clickable.
       }
-    } catch {
-      // Ignore if not clickable.
     }
   }
 
@@ -404,7 +408,11 @@ async function executeAction(
   const maxRetries = maxRetriesOpt || action.maxRetries || config.actionMaxRetries;
   const retryBaseWaitMs = retryBaseWaitMsOpt || action.retryBaseWaitMs || config.retryBaseWaitMs;
 
-  if (normalizedAction === ACTIONS.FINISH || normalizedAction === ACTIONS.FAIL) {
+  if (
+    normalizedAction === ACTIONS.FINISH ||
+    normalizedAction === ACTIONS.FAIL ||
+    normalizedAction === ACTIONS.ASK_HUMAN
+  ) {
     return { executed: false, status: normalizedAction };
   }
 
@@ -524,6 +532,7 @@ async function executeAction(
 
 module.exports = {
   ACTIONS,
+  detectCaptcha,
   resolveSelector,
   executeAction,
   setupDialogHandler,

@@ -3,10 +3,13 @@ const path = require('path');
 const OpenAI = require('openai');
 const config = require('./config');
 const { observePage } = require('./observer');
-const { ACTIONS, executeAction, setupDialogHandler, handleTransientUi } = require('./actions');
+const { ACTIONS, executeAction, setupDialogHandler, handleTransientUi, detectCaptcha } = require('./actions');
 const { actionSignature, extractJsonObject, truncate, timestampForFilename } = require('./utils');
+const { saveProject, relToRoot, maskSensitiveValue } = require('./project');
+const { generateDocs } = require('./docs');
 
 const ALLOWED_ACTIONS = new Set(Object.values(ACTIONS));
+const IGNORE_CAPTCHA_RE = /^(ignorar|ignore|skip|s)$/i;
 
 function actionRequiresSelector(actionName) {
   return [ACTIONS.CLICK, ACTIONS.TYPE, ACTIONS.SELECT, ACTIONS.CHECK, ACTIONS.UNCHECK, ACTIONS.UPLOAD].includes(
@@ -23,14 +26,8 @@ function createOpenAIClient() {
     throw new Error('Falta OPENAI_API_KEY en variables de entorno');
   }
 
-  const options = {
-    apiKey: config.openAIApiKey
-  };
-
-  if (config.openAIBaseUrl) {
-    options.baseURL = config.openAIBaseUrl;
-  }
-
+  const options = { apiKey: config.openAIApiKey };
+  if (config.openAIBaseUrl) options.baseURL = config.openAIBaseUrl;
   return new OpenAI(options);
 }
 
@@ -40,7 +37,11 @@ function normalizeAction(rawAction) {
     action: String(rawAction?.action || '').toLowerCase().trim(),
     selector: String(rawAction?.selector || '').trim(),
     value: rawAction?.value == null ? '' : String(rawAction.value),
-    reason: String(rawAction?.reason || '').trim()
+    reason: String(rawAction?.reason || '').trim(),
+    // Campos pensados para la documentación legible por humanos.
+    title: String(rawAction?.title || '').trim(),
+    description: String(rawAction?.description || '').trim(),
+    screen: String(rawAction?.screen || '').trim()
   };
 
   const aliases = {
@@ -50,12 +51,13 @@ function normalizeAction(rawAction) {
     navigate: ACTIONS.GOTO,
     done: ACTIONS.FINISH,
     complete: ACTIONS.FINISH,
-    error: ACTIONS.FAIL
+    error: ACTIONS.FAIL,
+    human: ACTIONS.ASK_HUMAN,
+    askhuman: ACTIONS.ASK_HUMAN,
+    'ask-human': ACTIONS.ASK_HUMAN
   };
 
-  if (aliases[mapped.action]) {
-    mapped.action = aliases[mapped.action];
-  }
+  if (aliases[mapped.action]) mapped.action = aliases[mapped.action];
 
   if (!ALLOWED_ACTIONS.has(mapped.action)) {
     throw new Error(`Acción no permitida por el agente: ${mapped.action}`);
@@ -64,32 +66,62 @@ function normalizeAction(rawAction) {
   return mapped;
 }
 
-function buildStateForAI({ objective, step, state, lastError, actionHistory, stepsLogPath }) {
-  return {
-    objective,
-    objectiveReminder: objective,
-    step,
-    maxSteps: config.maxSteps,
-    page: {
-      url: state.url,
-      title: state.title,
-      visibleText: truncate(state.visibleText, config.aiStateTextLimit),
-      forms: state.forms.slice(0, 8),
-      buttons: state.buttons.slice(0, 30),
-      links: state.links.slice(0, 30),
-      fields: state.fields.slice(0, 40),
-      screenshotPath: state.screenshotPath
-    },
-    lastError: lastError || '',
-    recentActions: actionHistory.slice(-8),
-    completedSteps: actionHistory.slice(-20),
-    completedStepsLogPath: stepsLogPath || ''
+/** Historial compacto que ve la IA (incluye pasos de ejecuciones anteriores del mismo proyecto). */
+function compactHistory(project) {
+  return project.steps.slice(-20).map((s) => ({
+    n: s.n,
+    actividad: s.run,
+    tipo: s.type,
+    estado: s.status,
+    accion: s.action,
+    selector: s.selector,
+    valor: s.value,
+    titulo: s.title,
+    url: s.url,
+    error: s.error,
+    nota: s.hint || (s.type === 'human' ? s.reason : '')
+  }));
+}
+
+function buildUserPromptText({ prompt, step, maxSteps, state, lastError, project, humanHint, runId, avoid = [] }) {
+  const previousObjectives = project.runs
+    .filter((r) => r.id !== runId)
+    .slice(-5)
+    .map((r) => `Actividad ${r.id} (${r.status}): ${truncate(r.prompt, 200)}`);
+
+  const pageSummary = {
+    url: state.url,
+    title: state.title,
+    visibleText: truncate(state.visibleText, config.aiStateTextLimit),
+    forms: state.forms.slice(0, 8),
+    buttons: state.buttons.slice(0, 30),
+    links: state.links.slice(0, 30),
+    fields: state.fields.slice(0, 40),
+    scroll: state.scroll
   };
+
+  return [
+    `Proyecto: ${project.name}`,
+    previousObjectives.length ? `Actividades anteriores del proyecto:\n${previousObjectives.join('\n')}` : '',
+    `Objetivo de esta actividad: ${prompt}`,
+    `Paso actual: ${step}`,
+    humanHint ? `INDICACIÓN DEL USUARIO (prioritaria, acaba de intervenir): ${humanHint}` : '',
+    `Último error: ${lastError || 'ninguno'}`,
+    avoid.length
+      ? `ACCIONES QUE NO DEBES REPETIR en esta página (ya fallaron o ya las hiciste sin avanzar). Elige una RUTA ALTERNATIVA:\n- ${avoid.join('\n- ')}`
+      : '',
+    'Pasos ya ejecutados (JSON):',
+    JSON.stringify(compactHistory(project), null, 2),
+    'Estado actual de la página (JSON):',
+    JSON.stringify(pageSummary, null, 2),
+    'Con base en el objetivo, los pasos ya ejecutados y el estado actual, devuelve SOLO la siguiente acción en JSON estricto.'
+  ]
+    .filter(Boolean)
+    .join('\n');
 }
 
 async function loadScreenshotAsDataUrl(screenshotPath) {
   if (!screenshotPath) return '';
-
   try {
     const imageBuffer = await fs.promises.readFile(screenshotPath);
     return `data:image/png;base64,${imageBuffer.toString('base64')}`;
@@ -99,116 +131,66 @@ async function loadScreenshotAsDataUrl(screenshotPath) {
   }
 }
 
-async function persistStepsLog({ logPath, objective, actionHistory, status = 'running', currentStep = 0, lastError = '' }) {
-  const content = {
-    objective,
-    status,
-    currentStep,
-    updatedAt: new Date().toISOString(),
-    lastError,
-    steps: actionHistory
-  };
+const SYSTEM_INSTRUCTION = [
+  'Eres un agente de automatización de navegador que además DOCUMENTA lo que hace para que lo lea una persona.',
+  'Debes elegir SOLO la siguiente acción para avanzar el objetivo de la actividad actual.',
+  'Considera los pasos ya ejecutados (incluidos los de actividades anteriores) para no perder contexto ni repetir trabajo.',
+  'Si hay screenshot adjunta, úsala para inferir qué botón/campo corresponde; no dependas solo del selector textual.',
+  'Responde únicamente JSON válido, sin markdown ni texto extra.',
+  'Formato exacto:',
+  '{"thought":"razonamiento interno breve","action":"click|type|select|check|uncheck|scroll|wait|goto|upload|ask_human|finish|fail","selector":"...","value":"...","reason":"...","title":"...","description":"...","screen":"..."}',
+  'Campos de documentación (en español, lenguaje natural, SIN selectores ni términos técnicos):',
+  '"title": título corto del paso, p.ej. "Llenar el formulario de registro".',
+  '"description": 1-2 frases dirigidas a un usuario final que explican qué hace este paso y por qué, apoyándote en lo que se ve en pantalla (etiquetas, botones, mensajes).',
+  '"screen": en pocas palabras qué pantalla/sección es y para qué sirve, p.ej. "Formulario de registro de cuenta".',
+  'Usa action="ask_human" (con la explicación en "value") cuando se necesite a una persona: CAPTCHA o verificación anti-bot, códigos OTP/2FA, verificación por correo o SMS, contraseñas o datos que NO te dieron, pagos, selector de archivos del sistema, o cualquier cosa que no puedas hacer. NUNCA inventes credenciales ni intentes saltarte un CAPTCHA.',
+  'Cada elemento trae "state": "visible" (se ve ahora), "fuera_de_pantalla" (existe, haz scroll antes) u "oculto" (existe pero no se ve: casi siempre está dentro de un menú/desplegable cerrado, p.ej. el avatar o nombre de usuario, un botón de hamburguesa o "Más"; ábrelo primero con click y luego usa el elemento). No intentes hacer click en elementos "oculto" directamente.',
+  'Prefiere selectores por texto visible (role=button:Texto, role=link:Texto, text=Texto) o por id/name. No uses pseudo-selectores jQuery como :contains().',
+  'Si una acción falló o se repitió sin cambiar la pantalla, NO la repitas: razona por qué (¿está oculto?, ¿falta scroll?, ¿hay un modal encima?, ¿faltan datos?) y prueba otra ruta (scroll, abrir menú, otro selector, goto a la URL directa). Si ya probaste varias rutas y nada funciona, usa ask_human.',
+  'No hagas pasos extra que el objetivo no pide; si el objetivo ya se cumplió, usa finish.',
+  'Si no puedes avanzar por otra causa, usa action="fail" y explica en reason.',
+  'Usa action="finish" SOLO cuando compruebes en pantalla que el objetivo se cumplió (p.ej. mensaje de éxito o la página esperada).'
+].join(' ');
 
-  await fs.promises
-    .writeFile(logPath, `${JSON.stringify(content, null, 2)}\n`, 'utf8')
-    .catch((error) => {
-      console.warn(`[Agent] No se pudo persistir log JSON de pasos: ${error.message}`);
-    });
-}
-
-function buildUserPromptText(payload) {
-  const pageSummary = {
-    url: payload.page?.url || '',
-    title: payload.page?.title || '',
-    visibleText: payload.page?.visibleText || '',
-    forms: payload.page?.forms || [],
-    buttons: payload.page?.buttons || [],
-    links: payload.page?.links || [],
-    fields: payload.page?.fields || [],
-    screenshotPath: payload.page?.screenshotPath || ''
-  };
-
-  return [
-    `Objetivo general: ${payload.objective || ''}`,
-    `Paso actual: ${payload.step}/${payload.maxSteps}`,
-    `Último error: ${payload.lastError || 'ninguno'}`,
-    `Ruta del log JSON de pasos: ${payload.completedStepsLogPath || 'n/a'}`,
-    'Pasos ya ejecutados (JSON):',
-    JSON.stringify(payload.completedSteps || [], null, 2),
-    'Estado actual de la página (JSON):',
-    JSON.stringify(pageSummary, null, 2),
-    'Con base en el objetivo general, los pasos ya ejecutados y el estado actual, devuelve SOLO la siguiente acción en JSON estricto.'
-  ].join('\n');
-}
-
-async function askAIForNextAction(client, payload, { screenshotDataUrl = '' } = {}) {
-  const systemInstruction = [
-    'Eres un agente de automatización de navegador.',
-    'Debes elegir SOLO la siguiente acción para avanzar el objetivo general.',
-    'Antes de responder, considera explícitamente los pasos ya ejecutados para no perder contexto.',
-    'Si hay screenshot adjunta, úsala para inferir mejor qué botón/campo corresponde, no dependas solo de selector textual.',
-    'Responde únicamente JSON válido, sin markdown ni texto extra.',
-    'Formato exacto:',
-    '{"thought":"...","action":"click|type|select|check|uncheck|scroll|wait|goto|finish|fail|upload","selector":"...","value":"...","reason":"..."}',
-    'Si no puedes avanzar, usa action="fail" y explica en reason.',
-    'Si el objetivo ya se cumplió, usa action="finish".'
-  ].join(' ');
-  console.log(
-    `[Agent][Paso ${payload.step}] Consultando a la IA para siguiente acción (url=${payload.page?.url || 'n/a'})...`
-  );
-
-  const userPromptText = buildUserPromptText(payload);
+async function askAIForNextAction(client, promptText, { step, screenshotDataUrl = '' } = {}) {
+  console.log(`[Agent][Paso ${step}] Consultando a la IA para siguiente acción...`);
   let includeImage = Boolean(screenshotDataUrl);
 
   for (let attempt = 1; attempt <= config.aiMaxRetries + 1; attempt += 1) {
     try {
-      console.log(`[Agent][Paso ${payload.step}] Intento IA ${attempt}/${config.aiMaxRetries + 1}`);
-
-      const userContent = [{ type: 'text', text: userPromptText }];
-      if (includeImage) {
-        userContent.push({
-          type: 'image_url',
-          image_url: { url: screenshotDataUrl }
-        });
-      }
+      const userContent = [{ type: 'text', text: promptText }];
+      if (includeImage) userContent.push({ type: 'image_url', image_url: { url: screenshotDataUrl } });
 
       const completion = await client.chat.completions.create({
         model: config.aiModel,
         temperature: 0.1,
         response_format: { type: 'json_object' },
         messages: [
-          { role: 'system', content: systemInstruction },
+          { role: 'system', content: SYSTEM_INSTRUCTION },
           { role: 'user', content: userContent }
         ]
       });
 
       const raw = completion.choices?.[0]?.message?.content || '';
       const parsed = extractJsonObject(raw);
-
-      if (!parsed) {
-        throw new Error('No se pudo parsear JSON de la IA');
-      }
+      if (!parsed) throw new Error('No se pudo parsear JSON de la IA');
 
       const normalized = normalizeAction(parsed);
       console.log(
-        `[Agent][Paso ${payload.step}] IA respondió acción=${normalized.action}, selector=${normalized.selector || 'n/a'}, value=${normalized.value ? '[con valor]' : 'n/a'}`
+        `[Agent][Paso ${step}] IA -> acción=${normalized.action}, selector=${normalized.selector || 'n/a'}, value=${normalized.value ? '[con valor]' : 'n/a'}`
       );
       return normalized;
     } catch (error) {
-      const errorMessage = String(error?.message || error || 'Error desconocido');
+      const message = String(error?.message || error || 'Error desconocido');
 
-      if (includeImage && /image|vision|multimodal|content/i.test(errorMessage)) {
+      if (includeImage && /image|vision|multimodal|content/i.test(message)) {
         includeImage = false;
-        console.warn(
-          `[Agent][Paso ${payload.step}] La llamada multimodal falló, reintentando sin imagen: ${errorMessage}`
-        );
+        console.warn(`[Agent][Paso ${step}] Falló la llamada multimodal, reintentando sin imagen: ${message}`);
         continue;
       }
 
-      console.warn(`[Agent][Paso ${payload.step}] Falló intento IA ${attempt}: ${error.message}`);
-      if (attempt > config.aiMaxRetries) {
-        throw error;
-      }
+      console.warn(`[Agent][Paso ${step}] Falló intento IA ${attempt}: ${message}`);
+      if (attempt > config.aiMaxRetries) throw error;
     }
   }
 
@@ -220,44 +202,158 @@ async function takeErrorScreenshot(page, screenshotDir, step) {
     screenshotDir,
     `step-${String(step).padStart(2, '0')}-error-${timestampForFilename()}.png`
   );
-  await page.screenshot({ path: errorShotPath, fullPage: true }).catch(() => { });
-  console.log(`[Agent][Paso ${step}] Screenshot de error generado: ${errorShotPath}`);
+  await page.screenshot({ path: errorShotPath, fullPage: true }).catch(() => {});
   return errorShotPath;
 }
 
-async function runAgent({
-  page,
-  prompt,
-  screenshotDir,
-  maxSteps = config.maxSteps,
-  enableHumanCursor = config.enableHumanCursor
-}) {
-  console.log(
-    `[Agent] Iniciando ejecución -> maxSteps=${maxSteps}, humanCursor=${enableHumanCursor}, screenshotDir=${screenshotDir}`
-  );
+/**
+ * Ejecuta una actividad (un prompt) sobre un proyecto.
+ * Nunca cierra el navegador: cuando se atora o necesita a una persona, pausa y espera.
+ */
+async function runAgent({ session, project, gate, run, prompt, maxSteps = config.maxSteps, enableHumanCursor = config.enableHumanCursor }) {
   const client = createOpenAIClient();
-  await setupDialogHandler(page);
-  console.log('[Agent] Handler de diálogos activo.');
+  const screenshotDir = project.paths.screenshotsDir;
 
-  const repeatedActionCounter = new Map();
-  const actionHistory = [];
   let lastError = '';
-  const stepsLogPath = path.join(config.logsDir, `agent-steps-${timestampForFilename()}.json`);
+  let humanHint = '';
+  let consecutiveErrors = 0;
+  let lastSignature = '';
+  let repeatCount = 0;
+  let stepsUsed = 0;
+  let budget = maxSteps;
+  const ignoredCaptchaPages = new Set();
+  const failedBySig = new Map(); // `${ruta}|${firma}` -> veces que falló
+  let recent = []; // últimas acciones `${ruta}|${firma}`
+  const pathOf = (url) => {
+    try {
+      const u = new URL(url);
+      return `${u.origin}${u.pathname}`;
+    } catch {
+      return url || '';
+    }
+  };
 
-  console.log(`[Agent] Log JSON de pasos: ${stepsLogPath}`);
-  await persistStepsLog({
-    logPath: stepsLogPath,
-    objective: prompt,
-    actionHistory,
-    status: 'running',
-    currentStep: 0,
-    lastError
-  });
+  async function record(entry) {
+    const n = (project.steps[project.steps.length - 1]?.n || 0) + 1;
+    project.steps.push({ n, run: run.id, timestamp: new Date().toISOString(), ...entry });
+    await saveProject(project);
+    await generateDocs(project).catch((error) => console.warn(`[Docs] No se pudo generar la documentación: ${error.message}`));
+  }
 
-  for (let step = 1; step <= maxSteps; step += 1) {
-    console.log(`[Agent][Paso ${step}] Observando pantalla...`);
-    await handleTransientUi(page);
+  const result = (ok, reason, extra = {}) => ({ ok, reason, steps: stepsUsed, ...extra });
 
+  /** Pausa y espera al usuario. Devuelve true si hay que abortar. */
+  async function intervene({ kind, reason, page, state, step, title, description, action }) {
+    const outcome = await gate.ask({ kind, reason, page });
+    await session.saveSession();
+
+    await record({
+      type: 'human',
+      status: kind,
+      kind,
+      reason,
+      url: state?.url || '',
+      screenshot: state?.screenshotPath ? relToRoot(project, state.screenshotPath) : '',
+      title: title || '',
+      description: description || '',
+      action: action || '',
+      hint: outcome.hint,
+      outcome: outcome.action === 'abort' ? 'aborted' : 'continued'
+    });
+
+    if (outcome.action === 'abort') return true;
+
+    humanHint = outcome.hint || '';
+    lastError = '';
+    consecutiveErrors = 0;
+    lastSignature = '';
+    repeatCount = 0;
+    recent = [];
+    failedBySig.clear();
+    return false;
+  }
+
+  /** Registra un fallo; si hay demasiados seguidos, pide ayuda en vez de seguir a ciegas. Devuelve true si hay que abortar. */
+  async function failure({ status, message, page, state, step, extra = {} }) {
+    lastError = message;
+    consecutiveErrors += 1;
+    console.error(`[Agent][Paso ${step}] ${status}: ${message}`);
+
+    await record({ type: 'error', status, error: truncate(message, 400), url: state?.url || '', ...extra });
+
+    if (consecutiveErrors >= config.maxConsecutiveErrors) {
+      return intervene({
+        kind: 'errors',
+        reason: `Van ${consecutiveErrors} errores seguidos. Último: ${truncate(message, 300)}`,
+        page,
+        state,
+        step
+      });
+    }
+    return false;
+  }
+
+  while (true) {
+    if (gate.isAborted()) return result(false, 'Interrumpido por el usuario', { aborted: true });
+
+    if (stepsUsed >= budget) {
+      const abort = await intervene({
+        kind: 'max_steps',
+        reason: `Se usaron ${budget} pasos y la actividad aún no termina. Enter para dar ${maxSteps} pasos más.`,
+        step: stepsUsed
+      });
+      if (abort) return result(false, `Se detuvo tras ${budget} pasos`, { aborted: true });
+      budget += maxSteps;
+    }
+
+    stepsUsed += 1;
+    const step = stepsUsed;
+
+    let page;
+    try {
+      page = await session.getPage();
+      await setupDialogHandler(page);
+      await handleTransientUi(page);
+    } catch (error) {
+      const abort = await failure({ status: 'browser_error', message: `Navegador no disponible: ${error.message}`, step });
+      if (abort) return result(false, 'Detenido por el usuario tras fallos del navegador', { aborted: true });
+      continue;
+    }
+
+    // CAPTCHA: se pausa hasta que el usuario lo resuelva y pulse continuar. No avanza sola.
+    try {
+      const pageKey = (() => {
+        try {
+          const u = new URL(page.url());
+          return `${u.origin}${u.pathname}`;
+        } catch {
+          return page.url();
+        }
+      })();
+
+      while (!ignoredCaptchaPages.has(pageKey) && (await detectCaptcha(page))) {
+        console.warn(`[Agent][Paso ${step}] Se detectó un CAPTCHA.`);
+        const captchaShot = await takeErrorScreenshot(page, screenshotDir, step);
+        const abort = await intervene({
+          kind: 'captcha',
+          reason: 'Hay un CAPTCHA / verificación anti-bot. Resuélvelo en el navegador (si es un falso positivo escribe "ignorar").',
+          page,
+          step,
+          title: 'Resolver verificación CAPTCHA',
+          description: 'El sitio pidió comprobar que quien navega es una persona, así que este paso lo resolvió el usuario manualmente.',
+          state: { url: page.url(), screenshotPath: captchaShot }
+        });
+        if (abort) return result(false, 'Detenido por el usuario (CAPTCHA)', { aborted: true });
+        if (IGNORE_CAPTCHA_RE.test(humanHint)) {
+          ignoredCaptchaPages.add(pageKey);
+          humanHint = '';
+        }
+      }
+    } catch (error) {
+      console.warn(`[Agent][Paso ${step}] No se pudo evaluar CAPTCHA: ${error.message}`);
+    }
+
+    // Observación
     let state;
     try {
       state = await observePage(page, {
@@ -268,258 +364,147 @@ async function runAgent({
       });
     } catch (error) {
       const screenshotPath = await takeErrorScreenshot(page, screenshotDir, step);
-      lastError = `Error observando página (contenido en cambio): ${error.message}. Screenshot: ${screenshotPath}`;
-      console.error(`[Agent][Paso ${step}] ${lastError}`);
-
-      actionHistory.push({
-        step,
-        timestamp: new Date().toISOString(),
+      const abort = await failure({
         status: 'observe_error',
-        error: truncate(error.message, 300),
-        screenshotPath
+        message: `Error observando la página: ${error.message}`,
+        page,
+        step,
+        extra: { screenshot: relToRoot(project, screenshotPath) }
       });
-      await persistStepsLog({
-        logPath: stepsLogPath,
-        objective: prompt,
-        actionHistory,
-        status: 'running',
-        currentStep: step,
-        lastError
-      });
+      if (abort) return result(false, 'Detenido por el usuario', { aborted: true });
       continue;
     }
 
-    console.log(
-      `[Agent][Paso ${step}] Estado observado -> url=${state.url}, screenshot=${state.screenshotPath}, botones=${state.buttons.length}, links=${state.links.length}, campos=${state.fields.length}`
-    );
+    if (/^https?:/i.test(state.url)) project.lastUrl = state.url;
 
-    const payload = buildStateForAI({
-      objective: prompt,
-      step,
-      state,
-      lastError,
-      actionHistory,
-      stepsLogPath
-    });
-
-    const screenshotDataUrl = await loadScreenshotAsDataUrl(state.screenshotPath);
-    if (screenshotDataUrl) {
-      console.log(`[Agent][Paso ${step}] Screenshot adjuntada a la petición multimodal del LLM.`);
-    }
-
+    // Decisión de la IA
     let nextAction;
     try {
-      nextAction = await askAIForNextAction(client, payload, { screenshotDataUrl });
+      const here = pathOf(state.url);
+      const avoid = new Set();
+      failedBySig.forEach((count, key) => {
+        if (key.startsWith(`${here}|`)) avoid.add(`${key.slice(here.length + 1)} (falló ${count} vez/veces)`);
+      });
+      const seen = new Map();
+      recent.filter((k) => k.startsWith(`${here}|`)).forEach((k) => seen.set(k, (seen.get(k) || 0) + 1));
+      seen.forEach((count, key) => {
+        if (count >= 2) avoid.add(`${key.slice(here.length + 1)} (ya hecha ${count} veces aquí)`);
+      });
+      const promptText = buildUserPromptText({ prompt, step, maxSteps, state, lastError, project, humanHint, runId: run.id, avoid: [...avoid] });
+      const screenshotDataUrl = await loadScreenshotAsDataUrl(state.screenshotPath);
+      nextAction = await askAIForNextAction(client, promptText, { step, screenshotDataUrl });
+      humanHint = '';
     } catch (error) {
-      const screenshotPath = await takeErrorScreenshot(page, screenshotDir, step);
-      lastError = `Error obteniendo acción de IA: ${error.message}. Screenshot: ${screenshotPath}`;
-      console.error(`[Agent][Paso ${step}] ${lastError}`);
-
-      actionHistory.push({
-        step,
-        timestamp: new Date().toISOString(),
+      const abort = await failure({
         status: 'ai_error',
-        url: state.url,
-        screenshotPath,
-        error: truncate(error.message, 300)
+        message: `Error obteniendo acción de la IA: ${error.message}`,
+        page,
+        state,
+        step
       });
-      await persistStepsLog({
-        logPath: stepsLogPath,
-        objective: prompt,
-        actionHistory,
-        status: 'running',
-        currentStep: step,
-        lastError
-      });
+      if (abort) return result(false, 'Detenido por el usuario tras errores de la IA', { aborted: true });
       continue;
     }
 
-    if (!nextAction || !nextAction.action) {
-      const screenshotPath = await takeErrorScreenshot(page, screenshotDir, step);
-      lastError = `La IA devolvió una acción vacía o inválida. Screenshot: ${screenshotPath}`;
-      console.error(`[Agent][Paso ${step}] ${lastError}`);
+    const safeValue = maskSensitiveValue(nextAction);
+    const docFields = {
+      url: state.url,
+      pageTitle: state.title,
+      action: nextAction.action,
+      selector: nextAction.selector,
+      value: truncate(safeValue, 200),
+      thought: truncate(nextAction.thought, 200),
+      reason: truncate(nextAction.reason, 300),
+      title: nextAction.title,
+      description: nextAction.description,
+      screen: nextAction.screen,
+      screenshot: relToRoot(project, state.screenshotPath)
+    };
 
-      actionHistory.push({
-        step,
-        timestamp: new Date().toISOString(),
-        status: 'invalid_action',
-        url: state.url,
-        screenshotPath
-      });
-      await persistStepsLog({
-        logPath: stepsLogPath,
-        objective: prompt,
-        actionHistory,
-        status: 'running',
-        currentStep: step,
-        lastError
-      });
-      continue;
-    }
-    const actionLabel = nextAction.selector
-      ? ` en "${nextAction.selector}"`
-      : nextAction.value
-        ? ` con valor "${nextAction.value}"`
-        : '';
-
-    console.log(`[Agent][Paso ${step}] Acción ${nextAction.action}${actionLabel}`);
-
-    const signature = actionSignature(nextAction);
-    const repeatedCount = (repeatedActionCounter.get(signature) || 0) + 1;
-    repeatedActionCounter.set(signature, repeatedCount);
-
-    if (repeatedCount > config.maxRepeatedAction) {
-      console.warn(
-        `[Agent][Paso ${step}] Acción repetida detectada ${repeatedCount} veces para firma: ${signature}`
-      );
-
-      actionHistory.push({
-        step,
-        timestamp: new Date().toISOString(),
-        status: 'blocked_repeated_action',
-        url: state.url,
-        action: nextAction.action,
-        selector: nextAction.selector,
-        value: truncate(nextAction.value, 120),
-        reason: 'Acción repetida por encima del umbral'
-      });
-      await persistStepsLog({
-        logPath: stepsLogPath,
-        objective: prompt,
-        actionHistory,
-        status: 'failed',
-        currentStep: step,
-        lastError
-      });
-
-      return {
-        ok: false,
-        reason: `La IA repitió demasiadas veces la misma acción: ${signature}`,
-        steps: step,
-        lastState: state,
-        stepsLogPath
-      };
-    }
-
+    // Acciones de control
     if (nextAction.action === ACTIONS.FINISH) {
-      console.log(`[Agent][Paso ${step}] IA indicó finish. Motivo: ${nextAction.reason || 'sin detalle'}`);
+      await record({ type: 'finish', status: 'finish', ...docFields });
+      return result(true, nextAction.reason || 'La IA reportó objetivo cumplido.', { lastState: state });
+    }
 
-      actionHistory.push({
+    if (nextAction.action === ACTIONS.ASK_HUMAN) {
+      const message = nextAction.value || nextAction.reason || 'La IA necesita que intervengas.';
+      const abort = await intervene({
+        kind: 'ask_human',
+        reason: message,
+        page,
+        state,
         step,
-        timestamp: new Date().toISOString(),
-        status: 'finish',
-        url: state.url,
-        action: nextAction.action,
-        selector: nextAction.selector,
-        value: truncate(nextAction.value, 120),
-        thought: truncate(nextAction.thought, 160),
-        reason: truncate(nextAction.reason, 220),
-        screenshotPath: state.screenshotPath
+        title: nextAction.title || 'Paso manual',
+        description: nextAction.description || `Este paso lo completó el usuario manualmente: ${message}`,
+        action: ACTIONS.ASK_HUMAN
       });
-      await persistStepsLog({
-        logPath: stepsLogPath,
-        objective: prompt,
-        actionHistory,
-        status: 'completed',
-        currentStep: step,
-        lastError
-      });
-
-      return {
-        ok: true,
-        reason: nextAction.reason || 'La IA reportó objetivo cumplido.',
-        steps: step,
-        lastState: state,
-        stepsLogPath
-      };
+      if (abort) return result(false, 'Detenido por el usuario', { aborted: true });
+      continue;
     }
 
     if (nextAction.action === ACTIONS.FAIL) {
-      console.warn(`[Agent][Paso ${step}] IA indicó fail. Motivo: ${nextAction.reason || 'sin detalle'}`);
-
-      actionHistory.push({
-        step,
-        timestamp: new Date().toISOString(),
-        status: 'fail',
-        url: state.url,
-        action: nextAction.action,
-        selector: nextAction.selector,
-        value: truncate(nextAction.value, 120),
-        thought: truncate(nextAction.thought, 160),
-        reason: truncate(nextAction.reason, 220),
-        screenshotPath: state.screenshotPath
+      const abort = await intervene({
+        kind: 'stuck',
+        reason: `La IA indica que no puede continuar: ${nextAction.reason || 'sin detalle'}. Ayúdala en el navegador o dale una indicación.`,
+        page,
+        state,
+        step
       });
-      await persistStepsLog({
-        logPath: stepsLogPath,
-        objective: prompt,
-        actionHistory,
-        status: 'failed',
-        currentStep: step,
-        lastError
-      });
+      if (abort) return result(false, nextAction.reason || 'La IA no pudo continuar y el usuario terminó.', { aborted: true });
+      continue;
+    }
 
-      return {
-        ok: false,
-        reason: nextAction.reason || 'La IA indicó que no puede continuar.',
-        steps: step,
-        lastState: state,
-        stepsLogPath
-      };
+    // Detección de bucles: la misma acción exacta, varias veces seguidas.
+    const signature = actionSignature(nextAction);
+    repeatCount = signature === lastSignature ? repeatCount + 1 : 1;
+    lastSignature = signature;
+
+    const recentKey = `${pathOf(state.url)}|${signature}`;
+    recent.push(recentKey);
+    if (recent.length > 14) recent.shift();
+    const cycleCount = recent.filter((k) => k === recentKey).length;
+
+    if (repeatCount > config.maxRepeatedAction || cycleCount >= 5) {
+      const abort = await intervene({
+        kind: 'stuck',
+        reason: `La IA lleva ${Math.max(repeatCount, cycleCount)} veces con la misma acción (${signature}) sin avanzar; probablemente está en un ciclo. Ayúdala o dale una indicación.`,
+        page,
+        state,
+        step
+      });
+      if (abort) return result(false, 'Detenido por el usuario (acción repetida)', { aborted: true });
+      continue;
     }
 
     if (actionRequiresSelector(nextAction.action) && !nextAction.selector) {
-      const screenshotPath = await takeErrorScreenshot(page, screenshotDir, step);
-      lastError = `Acción ${nextAction.action} sin selector. Se omite para continuar. Screenshot: ${screenshotPath}`;
-      console.warn(`[Agent][Paso ${step}] ${lastError}`);
-
-      actionHistory.push({
-        step,
-        timestamp: new Date().toISOString(),
-        status: 'skipped_missing_selector',
-        url: state.url,
-        action: nextAction.action,
-        reason: truncate(nextAction.reason, 220),
-        screenshotPath
+      const abort = await failure({
+        status: 'invalid_action',
+        message: `La acción ${nextAction.action} no trae selector.`,
+        page,
+        state,
+        step
       });
-      await persistStepsLog({
-        logPath: stepsLogPath,
-        objective: prompt,
-        actionHistory,
-        status: 'running',
-        currentStep: step,
-        lastError
-      });
+      if (abort) return result(false, 'Detenido por el usuario', { aborted: true });
       continue;
     }
 
     if (actionRequiresValue(nextAction.action) && !String(nextAction.value || '').trim()) {
-      const screenshotPath = await takeErrorScreenshot(page, screenshotDir, step);
-      lastError = `Acción ${nextAction.action} sin value. Se omite para continuar. Screenshot: ${screenshotPath}`;
-      console.warn(`[Agent][Paso ${step}] ${lastError}`);
-
-      actionHistory.push({
-        step,
-        timestamp: new Date().toISOString(),
-        status: 'skipped_missing_value',
-        url: state.url,
-        action: nextAction.action,
-        selector: nextAction.selector,
-        reason: truncate(nextAction.reason, 220),
-        screenshotPath
+      const abort = await failure({
+        status: 'invalid_action',
+        message: `La acción ${nextAction.action} no trae value.`,
+        page,
+        state,
+        step
       });
-      await persistStepsLog({
-        logPath: stepsLogPath,
-        objective: prompt,
-        actionHistory,
-        status: 'running',
-        currentStep: step,
-        lastError
-      });
+      if (abort) return result(false, 'Detenido por el usuario', { aborted: true });
       continue;
     }
 
+    // Ejecución (se descartan los errores de consola previos: los que lleguen serán de este paso)
+    session.drainIssues();
     try {
-      console.log(`[Agent][Paso ${step}] Ejecutando acción ${nextAction.action}...`);
+      console.log(`[Agent][Paso ${step}] Ejecutando ${nextAction.action}${nextAction.selector ? ` en "${nextAction.selector}"` : ''}...`);
       await executeAction(page, nextAction, {
         defaultWaitMs: config.defaultWaitMs,
         enableHumanCursor,
@@ -527,77 +512,40 @@ async function runAgent({
         retryBaseWaitMs: config.retryBaseWaitMs
       });
 
-      console.log(`[Agent][Paso ${step}] Acción ${nextAction.action} ejecutada correctamente.`);
-      actionHistory.push({
-        step,
-        timestamp: new Date().toISOString(),
-        status: 'executed',
-        url: state.url,
-        action: nextAction.action,
-        selector: nextAction.selector,
-        value: truncate(nextAction.value, 120),
-        thought: truncate(nextAction.thought, 160),
-        reason: truncate(nextAction.reason, 220),
-        screenshotPath: state.screenshotPath
-      });
       lastError = '';
-      await persistStepsLog({
-        logPath: stepsLogPath,
-        objective: prompt,
-        actionHistory,
-        status: 'running',
-        currentStep: step,
-        lastError
-      });
+      consecutiveErrors = 0;
+      try {
+        if (/^https?:/i.test(page.url())) project.lastUrl = page.url();
+      } catch {
+        // la página pudo cerrarse tras la acción
+      }
+      const issues = session.drainIssues();
+      await record({ type: 'action', status: 'executed', ...docFields, ...(issues.length ? { consoleErrors: issues.slice(-10) } : {}) });
+      await session.saveSession();
     } catch (error) {
       const screenshotPath = await takeErrorScreenshot(page, screenshotDir, step);
-      lastError = `Error ejecutando ${nextAction.action} (${nextAction.selector}): ${error.message}. Screenshot: ${screenshotPath}`;
-      console.error(`[Agent][Paso ${step}] ${lastError}`);
-
-      actionHistory.push({
-        step,
-        timestamp: new Date().toISOString(),
+      const failKey = `${pathOf(state.url)}|${signature}`;
+      failedBySig.set(failKey, (failedBySig.get(failKey) || 0) + 1);
+      const abort = await failure({
         status: 'execution_error',
-        url: state.url,
-        action: nextAction.action,
-        selector: nextAction.selector,
-        value: truncate(nextAction.value, 120),
-        reason: truncate(nextAction.reason, 220),
-        error: truncate(error.message, 300),
-        screenshotPath
+        message: `Error ejecutando ${nextAction.action} (${nextAction.selector}): ${error.message}. Si el elemento existe pero está oculto o fuera de pantalla, haz scroll o abre el menú que lo contiene.`,
+        page,
+        state,
+        step,
+        extra: {
+          action: nextAction.action,
+          selector: nextAction.selector,
+          title: nextAction.title,
+          description: nextAction.description,
+          screenshot: relToRoot(project, state.screenshotPath || screenshotPath),
+          errorScreenshot: relToRoot(project, screenshotPath),
+          consoleErrors: session.drainIssues().slice(-10)
+        }
       });
-      await persistStepsLog({
-        logPath: stepsLogPath,
-        objective: prompt,
-        actionHistory,
-        status: 'running',
-        currentStep: step,
-        lastError
-      });
-      await handleTransientUi(page);
+      if (abort) return result(false, 'Detenido por el usuario tras errores de ejecución', { aborted: true });
+      await handleTransientUi(page).catch(() => {});
     }
   }
-
-  console.warn(`[Agent] Se alcanzó el máximo de pasos (${maxSteps}) sin completar objetivo.`);
-
-  await persistStepsLog({
-    logPath: stepsLogPath,
-    objective: prompt,
-    actionHistory,
-    status: 'max_steps',
-    currentStep: maxSteps,
-    lastError
-  });
-
-  return {
-    ok: false,
-    reason: `Se alcanzó el máximo de pasos (${maxSteps}).`,
-    steps: maxSteps,
-    lastState: null,
-    stepsLogPath
-  };
 }
 
-module.exports = {
-  runAgent
-};
+module.exports = { runAgent };

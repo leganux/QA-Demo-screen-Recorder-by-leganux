@@ -146,3 +146,7 @@ videos/.DS_Store
 /videos
 .DS_Store
 /screenshots
+
+# Proyectos generados (sesiones/cookies, videos, capturas y documentación)
+/projects
+/release

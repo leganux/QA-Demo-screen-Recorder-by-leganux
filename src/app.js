@@ -1,217 +1,231 @@
-const readline = require('readline');
 const config = require('./config');
 const { parseCliArgs } = require('./utils');
-const { startBrowserSession, closeBrowserSession } = require('./browser');
-const { prepareDirectories, finalizeVideo } = require('./recorder');
+const { createBrowserSession } = require('./browser');
+const { finalizeVideos } = require('./recorder');
 const { runAgent } = require('./agent');
+const { createGate } = require('./human');
+const { loadProject, saveProject, relToRoot } = require('./project');
+const { generateDocs } = require('./docs');
+const { runManualSession } = require('./manual');
+const { enrichManualSteps } = require('./enrich');
 
 function printUsage() {
   console.log('Uso:');
-  console.log('node src/app.js --url="https://mi-sistema.com" --prompt="Registra una persona demo"');
-  console.log('npm run start -- --url="https://mi-sistema.com" --prompt="Crea un evento demo"');
-  console.log('Si no envías --url o --prompt, el programa te los pedirá en consola.');
-  console.log('Opcional: --clear-cache=true para borrar sesión/caché guardada antes de iniciar');
-  console.log('Opcional: --human-cursor=true|false para mostrar/ocultar movimiento de cursor humano');
-  console.log('Opcional: --browser-error-log=true|false para activar/desactivar log de errores navegador');
+  console.log('node src/app.js --project="Mi sistema" --url="https://mi-sistema.com" --prompt="Regístrate con estos datos..."');
+  console.log('Si no envías --project, --url o --prompt, el programa te los pedirá en consola.');
+  console.log('Retomar un proyecto: usa el mismo --project; se restaura la sesión (cookies) y la última URL.');
+  console.log('Modo manual (tú usas el sitio, la app documenta): --mode=manual  (--prompt es opcional: describe la sesión)');
+  console.log('Opcional: --clear-cache=true borra la sesión guardada del proyecto antes de iniciar');
+  console.log('Opcional: --human-cursor=true|false  --browser-error-log=true|false');
 }
 
-function validateCli({ url, prompt }) {
-  if (!url || !String(url).trim()) {
-    printUsage();
-    throw new Error('La URL es requerida');
-  }
+function truthy(...values) {
+  return values.some((v) => v === true || String(v || '').toLowerCase() === 'true');
+}
 
+function isValidUrl(value) {
   try {
     // eslint-disable-next-line no-new
-    new URL(url);
+    new URL(value);
+    return true;
   } catch {
-    throw new Error(`URL inválida: ${url}`);
-  }
-
-  if (!prompt || !String(prompt).trim()) {
-    printUsage();
-    throw new Error('El prompt es requerido');
+    return false;
   }
 }
 
-function askQuestion(rl, text) {
-  return new Promise((resolve) => {
-    rl.question(text, (answer) => resolve(String(answer || '').trim()));
-  });
-}
-
-async function askMissingInputs({ url, prompt }) {
-  let finalUrl = String(url || '').trim();
-  let finalPrompt = String(prompt || '').trim();
-
-  if (finalUrl && finalPrompt) {
-    return { url: finalUrl, prompt: finalPrompt };
+async function askUntil(gate, question, { validate = () => true, errorText = 'Valor inválido.', defaultValue = '' } = {}) {
+  while (true) {
+    const answer = await gate.prompt(question);
+    if (answer === null) throw new Error('No hay entrada interactiva para pedir los datos faltantes');
+    const value = answer || defaultValue;
+    if (value && validate(value)) return value;
+    console.log(errorText);
   }
-
-  if (!process.stdin.isTTY) {
-    printUsage();
-    throw new Error('Faltan --url o --prompt y no hay terminal interactiva para preguntarlos');
-  }
-
-  const rl = readline.createInterface({
-    input: process.stdin,
-    output: process.stdout
-  });
-
-  try {
-    while (!finalUrl) {
-      const value = await askQuestion(rl, 'Ingresa la URL inicial: ');
-      if (!value) {
-        console.log('La URL no puede estar vacía.');
-        continue;
-      }
-
-      try {
-        // eslint-disable-next-line no-new
-        new URL(value);
-        finalUrl = value;
-      } catch {
-        console.log(`URL inválida: ${value}`);
-      }
-    }
-
-    while (!finalPrompt) {
-      const value = await askQuestion(rl, 'Ingresa el prompt de la tarea: ');
-      if (!value) {
-        console.log('El prompt no puede estar vacío.');
-        continue;
-      }
-      finalPrompt = value;
-    }
-  } finally {
-    rl.close();
-  }
-
-  return { url: finalUrl, prompt: finalPrompt };
 }
 
 async function main() {
   const args = parseCliArgs(process.argv.slice(2));
-  let url = args.url;
-  let prompt = args.prompt;
-  const clearCache =
-    args['clear-cache'] === true ||
-    String(args['clear-cache'] || '').toLowerCase() === 'true' ||
-    args.clearCache === true ||
-    String(args.clearCache || '').toLowerCase() === 'true';
+  const clearCache = truthy(args['clear-cache'], args.clearCache);
   const humanCursor =
     args['human-cursor'] == null && args.humanCursor == null
       ? config.enableHumanCursor
-      : args['human-cursor'] === true ||
-          String(args['human-cursor'] || '').toLowerCase() === 'true' ||
-          args.humanCursor === true ||
-          String(args.humanCursor || '').toLowerCase() === 'true';
+      : truthy(args['human-cursor'], args.humanCursor);
   const browserErrorLog =
     args['browser-error-log'] == null && args.browserErrorLog == null
       ? config.enableBrowserErrorLog
-      : args['browser-error-log'] === true ||
-          String(args['browser-error-log'] || '').toLowerCase() === 'true' ||
-          args.browserErrorLog === true ||
-          String(args.browserErrorLog || '').toLowerCase() === 'true';
+      : truthy(args['browser-error-log'], args.browserErrorLog);
 
-  console.log('[App] Iniciando Browser Agent Recorder...');
-  console.log(`[App] Configuración inicial -> clearCache=${clearCache}, humanCursor=${humanCursor}, browserErrorLog=${browserErrorLog}`);
-  console.log(
-    `[App] Directorios -> videos=${config.outputDir}, screenshots=${config.screenshotDir}, sesión=${config.sessionDir}, logs=${config.logsDir}`
-  );
+  const gate = createGate();
+  const interactive = Boolean(process.stdin.isTTY);
 
-  const askedInputs = await askMissingInputs({ url, prompt });
-  url = askedInputs.url;
-  prompt = askedInputs.prompt;
+  // Un error suelto nunca debe tumbar el proceso ni cerrar el navegador.
+  process.on('unhandledRejection', (reason) => console.error(`[App] Promesa rechazada sin manejar: ${reason?.message || reason}`));
+  process.on('uncaughtException', (error) => console.error(`[App] Excepción sin manejar: ${error?.stack || error}`));
 
-  console.log(`[App] URL objetivo: ${url}`);
-  console.log(`[App] Prompt recibido (${String(prompt).length} caracteres)`);
+  const onSignal = (signal) => {
+    if (gate.isAborted()) {
+      console.log(`\n[App] ${signal} otra vez: salida inmediata.`);
+      process.exit(130);
+    }
+    console.log(`\n[App] ${signal} recibido: cerrando ordenadamente y guardando sesión y documentación...`);
+    gate.abort();
+  };
+  process.on('SIGINT', () => onSignal('SIGINT'));
+  process.on('SIGTERM', () => onSignal('SIGTERM'));
 
-  validateCli({ url, prompt });
+  console.log('[App] Browser Agent Recorder');
 
-  console.log('[App] Preparando directorios de trabajo...');
-  await prepareDirectories(config.outputDir, config.screenshotDir, config.sessionDir, config.logsDir);
-  console.log('[App] Directorios listos.');
-
+  let project;
   let session;
-  let pageVideo;
-  let rawVideoPath = '';
+  let currentRun = null;
+  let exitCode = 0;
 
   try {
-    console.log('[App] Iniciando sesión de navegador...');
-    session = await startBrowserSession({
-      url,
+    // 1) Proyecto
+    const projectName =
+      (typeof args.project === 'string' && args.project.trim()) ||
+      (await askUntil(gate, 'Nombre del proyecto: ', { errorText: 'El nombre no puede estar vacío.' }));
+
+    project = await loadProject(projectName);
+    if (project.isNew) {
+      console.log(`[App] Proyecto nuevo "${project.name}" -> ${project.paths.root}`);
+    } else {
+      const done = project.steps.filter((s) => s.type === 'action' && s.status === 'executed').length;
+      console.log(`[App] Retomando proyecto "${project.name}": ${project.runs.length} actividad(es), ${done} paso(s) documentados.`);
+      if (project.lastUrl) console.log(`[App] Última URL visitada: ${project.lastUrl}`);
+    }
+
+    // 2) URL (si el proyecto ya existe, Enter acepta la última URL visitada)
+    const suggestedUrl = project.lastUrl || project.startUrl;
+    let url = typeof args.url === 'string' ? args.url.trim() : '';
+    if (!url) {
+      url = suggestedUrl && !interactive
+        ? suggestedUrl
+        : await askUntil(gate, `URL${suggestedUrl ? ` [Enter = ${suggestedUrl}]` : ''}: `, {
+            validate: isValidUrl,
+            errorText: 'URL inválida (incluye https://).',
+            defaultValue: suggestedUrl
+          });
+    }
+    if (!isValidUrl(url)) {
+      printUsage();
+      throw new Error(`URL inválida: ${url}`);
+    }
+    if (!project.startUrl) project.startUrl = url;
+
+    // 3) Modo y prompt
+    let mode = String(args.mode || '').toLowerCase();
+    if (!['agent', 'manual'].includes(mode)) {
+      mode = 'agent';
+      if (!args.mode && !args.prompt && interactive) {
+        const choice = await gate.prompt('Modo: [1] Agente IA (la IA maneja el sitio)  [2] Manual (tú lo usas, la app documenta)  [1]: ');
+        if (choice === '2' || /^man/i.test(choice || '')) mode = 'manual';
+      }
+    }
+
+    let prompt =
+      (typeof args.prompt === 'string' && args.prompt.trim()) ||
+      (mode === 'manual'
+        ? ''
+        : await askUntil(gate, 'Instrucción para el agente (qué debe hacer y documentar): ', { errorText: 'La instrucción no puede estar vacía.' }));
+
+    await saveProject(project);
+
+    // 4) Navegador con la sesión del proyecto
+    session = await createBrowserSession({
+      project,
       viewport: config.viewport,
-      outputDir: config.outputDir,
-      sessionDir: config.sessionDir,
+      headless: config.headless,
       clearCache,
-      logsDir: config.logsDir,
       enableBrowserErrorLog: browserErrorLog
     });
+    await session.goto(url);
 
-    console.log('[App] Sesión de navegador iniciada correctamente.');
+    // 5) Actividades: tras cada una, si hay terminal, se puede dar la siguiente sin cerrar nada.
+    while (prompt || mode === 'manual') {
+      currentRun = { id: (project.runs[project.runs.length - 1]?.id || 0) + 1, prompt, mode, startedAt: new Date().toISOString(), status: 'running' };
+      project.runs.push(currentRun);
+      await saveProject(project);
+      await generateDocs(project);
+      console.log(`\n[App] ▶ ${mode === 'manual' ? 'Sesión manual' : 'Actividad'} ${currentRun.id}${prompt ? `: ${prompt}` : ''}`);
 
-    const { page } = session;
-    pageVideo = page.video();
+      let result;
+      try {
+        result =
+          mode === 'manual'
+            ? await runManualSession({ session, project, gate, run: currentRun })
+            : await runAgent({ session, project, gate, run: currentRun, prompt, maxSteps: config.maxSteps, enableHumanCursor: humanCursor });
+      } catch (error) {
+        console.error(`[App] Error en la actividad (el navegador sigue abierto): ${error.message}`);
+        result = { ok: false, reason: error.message, steps: 0 };
+      }
 
-    if (pageVideo) {
-      console.log('[App] Grabación de video activa para la página actual.');
-    } else {
-      console.warn('[App] No se detectó stream de video en la página.');
-    }
+      if (mode === 'manual') {
+        try {
+          await enrichManualSteps({ project, run: currentRun });
+        } catch (error) {
+          console.warn(`[App] No se pudo mejorar la redacción con IA: ${error.message}`);
+        }
+      }
 
-    console.log('[App] Ejecutando agente...');
-    const result = await runAgent({
-      page,
-      prompt,
-      screenshotDir: config.screenshotDir,
-      maxSteps: config.maxSteps,
-      enableHumanCursor: humanCursor
-    });
+      currentRun.status = result.ok ? 'completed' : result.aborted ? 'aborted' : 'incomplete';
+      currentRun.reason = result.reason || '';
+      currentRun.finishedAt = new Date().toISOString();
+      await saveProject(project);
+      await generateDocs(project);
+      await session.saveSession();
 
-    if (result.stepsLogPath) {
-      console.log(`[App] Log JSON de pasos del agente: ${result.stepsLogPath}`);
-    }
+      console.log(
+        result.ok
+          ? `[App] ✅ Actividad ${currentRun.id} completada en ${result.steps} pasos. ${result.reason}`
+          : `[App] ⚠️ Actividad ${currentRun.id} terminó sin completarse: ${result.reason}`
+      );
+      currentRun = null;
 
-    if (result.ok) {
-      console.log(`[App] Tarea completada en ${result.steps} pasos.`);
-    } else {
-      console.log(`[App] Tarea finalizada con advertencias: ${result.reason}`);
+      if (mode === 'manual' || gate.isAborted() || !interactive) break;
+
+      const next = await gate.prompt('\nSiguiente instrucción para este proyecto (Enter o q para terminar y guardar): ');
+      if (!next || /^(q|quit|salir|exit|terminar)$/i.test(next)) break;
+      prompt = next;
     }
   } catch (error) {
     console.error(`[App] Error general: ${error.message}`);
-    process.exitCode = 1;
+    exitCode = 1;
   } finally {
+    if (currentRun) {
+      currentRun.status = 'aborted';
+      currentRun.finishedAt = new Date().toISOString();
+    }
+
     if (session) {
-      console.log('[App] Cerrando sesión de navegador...');
-      await closeBrowserSession(session);
-      console.log('[App] Sesión de navegador cerrada.');
-    }
-
-    if (pageVideo) {
-      console.log('[App] Recuperando ruta de video temporal...');
-      rawVideoPath = await pageVideo.path().catch(() => '');
-      if (rawVideoPath) {
-        console.log(`[App] Video temporal detectado: ${rawVideoPath}`);
-      } else {
-        console.warn('[App] No se obtuvo ruta de video temporal.');
+      try {
+        const rawVideos = await session.close();
+        const finals = await finalizeVideos(rawVideos, project.paths.videosDir, 'sesion');
+        const createdAt = new Date().toISOString();
+        const runIds = project.runs.filter((r) => r.startedAt).map((r) => r.id);
+        for (const file of finals) project.videos.push({ file: relToRoot(project, file), createdAt, runIds });
+      } catch (error) {
+        console.error(`[App] No fue posible cerrar/guardar los videos: ${error.message}`);
+        exitCode = 1;
       }
     }
 
-    try {
-      console.log('[App] Finalizando video (moviendo a carpeta final)...');
-      const finalVideoPath = await finalizeVideo(rawVideoPath, config.outputDir, 'tutorial');
-      if (finalVideoPath) {
-        console.log(`[App] Video generado en: ${finalVideoPath}`);
-      } else {
-        console.warn('[App] No se generó video final en esta ejecución.');
+    if (project) {
+      try {
+        await saveProject(project);
+        const docsPath = await generateDocs(project);
+        console.log(`\n[App] 📄 Documentación: ${docsPath}`);
+        console.log(`[App] 📁 Proyecto (sesión, videos, capturas, logs): ${project.paths.root}`);
+        console.log('[App] La próxima vez usa el mismo nombre de proyecto para retomar con la sesión guardada.');
+      } catch (error) {
+        console.error(`[App] No se pudo guardar el proyecto/documentación: ${error.message}`);
+        exitCode = 1;
       }
-    } catch (error) {
-      console.error(`[App] No fue posible mover el video final: ${error.message}`);
-      process.exitCode = 1;
     }
 
+    gate.close();
     console.log('[App] Proceso finalizado.');
+    process.exitCode = exitCode;
   }
 }
 

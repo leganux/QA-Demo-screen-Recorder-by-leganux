@@ -109,6 +109,90 @@ function isTransientObservationError(error) {
   return patterns.some((pattern) => message.includes(pattern));
 }
 
+/**
+ * Lee los elementos interactivos directamente del DOM real, con su visibilidad:
+ *  - visible: se ve ahora en pantalla
+ *  - fuera_de_pantalla: existe y se ve, pero requiere scroll
+ *  - oculto: existe pero no se ve (p.ej. dentro de un menú/desplegable cerrado)
+ * Así la IA puede razonar "Cerrar sesión está oculto: abro primero el menú del perfil".
+ */
+async function collectLiveElements(page) {
+  return page.evaluate(() => {
+    const vh = window.innerHeight;
+    const vw = window.innerWidth;
+    const clean = (t) => String(t || '').replace(/\s+/g, ' ').trim();
+    const q = (v) => v.replace(/"/g, '\\"');
+
+    const hint = (el, text) => {
+      if (el.id) return `#${CSS.escape(el.id)}`;
+      const name = el.getAttribute('name');
+      if (name) return `${el.tagName.toLowerCase()}[name="${q(name)}"]`;
+      const testId = el.getAttribute('data-testid');
+      if (testId) return `[data-testid="${q(testId)}"]`;
+      const tag = el.tagName.toLowerCase();
+      const isButton = tag === 'button' || el.getAttribute('role') === 'button' || (tag === 'input' && ['submit', 'button'].includes(el.type));
+      if (text && text.length < 60) {
+        if (isButton) return `role=button:${text}`;
+        if (tag === 'a') return `role=link:${text}`;
+        return `text=${text}`;
+      }
+      const cls = [...el.classList].slice(0, 2).join('.');
+      return cls ? `${tag}.${cls}` : tag;
+    };
+
+    const nodes = document.querySelectorAll(
+      'button, a, input, select, textarea, summary, [role="button"], [role="menuitem"], [role="link"], [role="tab"], [onclick]'
+    );
+    const buttons = [];
+    const links = [];
+    const fields = [];
+
+    nodes.forEach((el) => {
+      const tag = el.tagName.toLowerCase();
+      const type = (el.getAttribute('type') || '').toLowerCase();
+      if (tag === 'input' && type === 'hidden') return;
+
+      const r = el.getBoundingClientRect();
+      const cs = getComputedStyle(el);
+      const rendered = r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none' && cs.opacity !== '0';
+      const inView = rendered && r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw;
+      const isField = ['input', 'select', 'textarea'].includes(tag) && !['submit', 'button', 'image', 'reset'].includes(type);
+      const label = el.labels && el.labels[0] ? clean(el.labels[0].innerText) : '';
+      const text = clean(el.innerText || el.value || el.getAttribute('aria-label') || el.title || el.placeholder || label).slice(0, 100);
+
+      const item = {
+        tag,
+        type: type || undefined,
+        text,
+        label: isField ? label || clean(el.placeholder) : undefined,
+        selectorHint: hint(el, text),
+        state: !rendered ? 'oculto' : inView ? 'visible' : 'fuera_de_pantalla',
+        disabled: el.disabled || undefined
+      };
+
+      if (isField) fields.push(item);
+      else if (tag === 'a') links.push(item);
+      else buttons.push(item);
+    });
+
+    // Lo visible primero; los ocultos sin texto no aportan nada.
+    const rank = { visible: 0, fuera_de_pantalla: 1, oculto: 2 };
+    const sort = (list, max) =>
+      list
+        .filter((i) => i.state !== 'oculto' || i.text)
+        .sort((a, b) => rank[a.state] - rank[b.state])
+        .slice(0, max);
+
+    const doc = document.documentElement;
+    return {
+      buttons: sort(buttons, 40),
+      links: sort(links, 40),
+      fields: sort(fields, 40),
+      scroll: { y: Math.round(window.scrollY), max: Math.max(0, Math.round(doc.scrollHeight - vh)) }
+    };
+  });
+}
+
 async function observePage(page, { screenshotDir, step, retries = 3, retryBaseWaitMs = 350 }) {
   let lastError;
 
@@ -132,14 +216,20 @@ async function observePage(page, { screenshotDir, step, retries = 3, retryBaseWa
 
       const $ = cheerio.load(content || '<html><body></body></html>');
 
+      const live = await collectLiveElements(page).catch((error) => {
+        console.warn(`[Observer][Paso ${step}] No se pudo leer el DOM en vivo (uso HTML estático): ${error.message}`);
+        return null;
+      });
+
       const state = {
         url,
+        scroll: live?.scroll,
         title,
         visibleText: getMainVisibleText($),
         forms: getFormSummaries($),
-        buttons: collectElements($, 'button, input[type="submit"], input[type="button"]', 40),
-        links: collectElements($, 'a', 40),
-        fields: collectElements($, 'input, select, textarea', 70),
+        buttons: live?.buttons || collectElements($, 'button, input[type="submit"], input[type="button"]', 40),
+        links: live?.links || collectElements($, 'a', 40),
+        fields: live?.fields || collectElements($, 'input, select, textarea', 70),
         screenshotPath
       };
 

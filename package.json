@@ -1,11 +1,16 @@
 {
-  "name": "browser-agent-recorder",
+  "name": "documentator",
   "version": "1.0.0",
-  "description": "MVP de agente de navegador con Playwright + OpenAI para automatizar tareas y grabar video",
-  "main": "src/app.js",
+  "description": "Documentación y QA automáticos: agente de navegador con Playwright + OpenAI, y modo manual con captura en segundo plano",
+  "main": "electron/main.js",
   "scripts": {
     "start": "node src/app.js",
-    "web": "node src/web.js"
+    "record": "node src/app.js --mode=manual",
+    "web": "node src/web.js",
+    "app": "electron .",
+    "pack": "electron-builder --dir",
+    "release": "node scripts/release.js",
+    "icon": "electron scripts/make-icon.js"
   },
   "keywords": [
     "playwright",
@@ -14,12 +19,63 @@
     "automation",
     "recorder"
   ],
-  "author": "",
+  "author": "leganux",
   "license": "MIT",
   "dependencies": {
     "cheerio": "^1.1.0",
     "dotenv": "^16.6.1",
     "openai": "^4.104.0",
     "playwright": "^1.54.2"
+  },
+  "devDependencies": {
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0"
+  },
+  "productName": "Documentator",
+  "build": {
+    "appId": "com.leganux.documentator",
+    "productName": "Documentator",
+    "asar": false,
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "build/icon.png",
+      "electron/**",
+      "src/**",
+      "package.json",
+      "node_modules/**/*",
+      "!node_modules/.cache",
+      "!**/*.map"
+    ],
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "icon": "build/icon.png"
+    },
+    "linux": {
+      "category": "Development",
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "icon": "build/icon.png"
+    },
+    "win": {
+      "target": [
+        "nsis",
+        "zip"
+      ],
+      "icon": "build/icon.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    },
+    "artifactName": "Documentator-${version}-${os}-${arch}.${ext}"
   }
 }
