@@ -3,6 +3,7 @@ const path = require('path');
 const { chromium } = require('playwright');
 const { timestampForFilename } = require('./utils');
 const { writeJsonAtomic } = require('./project');
+const { createVideoRecorder } = require('./video');
 
 const MAX_RELAUNCHES = 3;
 
@@ -78,7 +79,33 @@ async function readStorageState(file) {
  *   (las que no tienen caducidad y Chrome descarta al cerrarse) y retomar en la siguiente ejecución.
  * - Si el navegador se cierra solo, se vuelve a abrir con la sesión y en la última URL.
  */
-async function createBrowserSession({ project, viewport, headless = false, clearCache = false, enableBrowserErrorLog = true }) {
+const MOBILE = {
+  viewport: { width: 405, height: 720 }, // 9:16
+  deviceScaleFactor: 2,
+  isMobile: true,
+  hasTouch: true,
+  userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Mobile Safari/537.36'
+};
+
+// El video se codifica en vivo: se limita a 1280px de ancho para no cargar la máquina.
+function fitVideo(width, height) {
+  const scale = Math.min(1, 1280 / width);
+  return { width: Math.round(width * scale), height: Math.round(height * scale) };
+}
+
+/** Opciones de ventana/video: pantalla completa (tamaño detectado) o móvil 9:16. */
+function displayOptions({ view, screen, viewport, headless, dir }) {
+  if (view === 'mobile') return { ...MOBILE, recordVideo: { dir, size: MOBILE.viewport } };
+  if (headless) return { viewport, recordVideo: { dir, size: viewport } };
+  const { width, height } = screen || { width: 1920, height: 1080 };
+  return {
+    viewport: null, // la página ocupa toda la ventana
+    args: [`--window-size=${width},${height}`, '--window-position=0,0', '--start-maximized'],
+    recordVideo: { dir, size: fitVideo(width, Math.max(480, height - 130)) }
+  };
+}
+
+async function createBrowserSession({ project, viewport, view = 'full', screen = null, headless = false, clearCache = false, enableBrowserErrorLog = true }) {
   const { paths } = project;
 
   if (clearCache) {
@@ -91,6 +118,10 @@ async function createBrowserSession({ project, viewport, headless = false, clear
   if (errorLog.logFilePath) console.log(`[Browser] Log de errores del navegador: ${errorLog.logFilePath}`);
 
   const videos = [];
+  const display = displayOptions({ view, screen, viewport, headless, dir: paths.videosDir });
+  // Grabador propio (pausable). Si no se encuentra ffmpeg, se usa el de Playwright, sin pausa.
+  const recorder = createVideoRecorder({ dir: paths.videosDir, size: display.recordVideo.size });
+  if (recorder) delete display.recordVideo;
   let context = null;
   let activePage = null;
   let closed = true;
@@ -149,8 +180,7 @@ async function createBrowserSession({ project, viewport, headless = false, clear
         handleSIGTERM: false,
         handleSIGHUP: false,
         slowMo: 50,
-        viewport,
-        recordVideo: { dir: paths.videosDir, size: viewport }
+        ...display
       });
     } catch (error) {
       throw new Error(
@@ -169,9 +199,22 @@ async function createBrowserSession({ project, viewport, headless = false, clear
     ctx.on('page', trackPage);
 
     await restoreStorage(ctx);
+    if (recorder) await recorder.attachContext(ctx);
     for (const hook of contextHooks) await hook(ctx);
     ctx.pages().forEach(trackPage);
     if (!ctx.pages().length) trackPage(await ctx.newPage());
+
+    if (!headless && view !== 'mobile') {
+      // En macOS --start-maximized no siempre se respeta; se pide también por CDP.
+      try {
+        const cdp = await ctx.newCDPSession(ctx.pages()[0]);
+        const { windowId } = await cdp.send('Browser.getWindowForTarget');
+        await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'maximized' } });
+        await cdp.detach();
+      } catch {
+        // se queda con el tamaño de --window-size
+      }
+    }
   }
 
   async function saveSession() {
@@ -229,6 +272,7 @@ async function createBrowserSession({ project, viewport, headless = false, clear
   async function close() {
     closing = true;
     await saveSession();
+    const recorded = recorder ? await recorder.stop() : [];
     await errorLog.stop().catch(() => {});
 
     if (context && !closed) {
@@ -236,7 +280,7 @@ async function createBrowserSession({ project, viewport, headless = false, clear
       await context.close().catch(() => {});
     }
 
-    const files = [];
+    const files = [...recorded];
     for (const video of videos) {
       const file = await video.path().catch(() => '');
       if (file && fs.existsSync(file)) files.push(file);
@@ -251,7 +295,7 @@ async function createBrowserSession({ project, viewport, headless = false, clear
     if (context && !closed) await fn(context);
   }
 
-  return { getPage, goto, saveSession, close, addContextHook, onClose: (fn) => closeListeners.push(fn), drainIssues: () => errorLog.drain(), isOpen: () => !closed };
+  return { getPage, goto, saveSession, close, addContextHook, onClose: (fn) => closeListeners.push(fn), drainIssues: () => errorLog.drain(), setIdlePause: (v) => recorder?.setIdlePause(v), activity: () => recorder?.activity(), isOpen: () => !closed };
 }
 
 module.exports = { createBrowserSession };

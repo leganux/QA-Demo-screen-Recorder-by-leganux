@@ -120,6 +120,11 @@ function buildArgs(payload) {
   args.push('--project', project);
   if (url) args.push('--url', url);
   args.push(`--mode=${mode}`);
+  const session = String(payload.session || '').trim();
+  if (!session) throw new Error('El nombre de la sesión es requerido');
+  args.push('--session', session);
+  args.push(`--view=${payload.view === 'mobile' ? 'mobile' : 'full'}`);
+  if (/^\d{3,5}x\d{3,5}$/.test(String(payload.screen || ''))) args.push(`--screen=${payload.screen}`);
   if (prompt) args.push('--prompt', prompt);
 
   if (parseBoolean(payload.clearCache, false)) {
@@ -325,6 +330,30 @@ function getPublicState() {
   };
 }
 
+// Solo lo compartible: documentación, capturas y videos. Nunca la sesión ni las cookies.
+function sendProjectZip(res, name) {
+  const slug = name.trim() ? slugify(name) : state.projectSlug;
+  const root = slug ? path.join(config.projectsDir, slug) : '';
+  if (!root || !fs.existsSync(path.join(root, 'project.json'))) {
+    return sendJson(res, 404, { ok: false, error: 'No se encontró ese proyecto' });
+  }
+  const zip = new (require('yazl').ZipFile)();
+  const add = (rel) => {
+    const abs = path.join(root, rel);
+    if (!fs.existsSync(abs)) return;
+    for (const entry of fs.readdirSync(abs, { withFileTypes: true })) {
+      const child = path.join(rel, entry.name);
+      if (entry.isDirectory()) add(child);
+      else if (entry.isFile() && !entry.name.startsWith('.') && !entry.name.endsWith('.tmp')) zip.addFile(path.join(root, child), `${slug}/${child.split(path.sep).join('/')}`);
+    }
+  };
+  ['docs', 'screenshots', 'videos'].forEach(add);
+  res.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Disposition': `attachment; filename="${slug}.zip"` });
+  zip.outputStream.pipe(res);
+  zip.end();
+  return undefined;
+}
+
 const server = http.createServer(async (req, res) => {
   const method = req.method || 'GET';
   const requestUrl = new URL(req.url || '/', `http://${HOST}:${PORT}`);
@@ -388,6 +417,31 @@ const server = http.createServer(async (req, res) => {
     }
     const result = addNote(text);
     return sendJson(res, result.ok ? 200 : 409, result);
+  }
+
+  if (method === 'POST' && requestUrl.pathname === '/api/screenshot') {
+    const child = state.process;
+    if (!child || state.mode !== 'manual' || state.status !== 'running') {
+      return sendJson(res, 409, { ok: false, error: 'No hay una grabación manual en curso' });
+    }
+    child.stdin.write('__SHOT__\n');
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (method === 'POST' && requestUrl.pathname === '/api/open-folder') {
+    fs.mkdirSync(config.projectsDir, { recursive: true });
+    const cmd = { darwin: 'open', win32: 'explorer' }[process.platform] || 'xdg-open';
+    const opener = spawn(cmd, [config.projectsDir], { detached: true, stdio: 'ignore' });
+    opener.once('error', (error) => sendJson(res, 500, { ok: false, error: error.message }));
+    opener.once('spawn', () => {
+      opener.unref();
+      sendJson(res, 200, { ok: true });
+    });
+    return undefined;
+  }
+
+  if (method === 'GET' && requestUrl.pathname === '/api/zip') {
+    return sendProjectZip(res, requestUrl.searchParams.get('project') || '');
   }
 
   if (method === 'POST' && requestUrl.pathname === '/api/finish') {

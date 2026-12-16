@@ -218,10 +218,11 @@
 
     <section class="panel human-box" id="manual-box" style="border-color:var(--ok);background:#0d2a1f">
       <h2 style="color:var(--ok)">🎥 Grabando en modo manual</h2>
-      <p class="hint">Usa el sitio en la ventana del navegador: cada acción se documenta con captura, y los errores de consola/red se anotan. Cierra la ventana o pulsa terminar para generar la documentación.</p>
+      <p class="hint">Usa el sitio en la ventana del navegador: se toma captura solo cuando haces algo (clic, escribir, cambiar un valor, entrar o salir de un campo), y los errores de consola/red se anotan. Cierra la ventana o pulsa terminar para generar la documentación.</p>
       <label for="note-input">Agregar una nota a la documentación (opcional)</label>
       <input id="note-input" placeholder="Ej: aquí el sistema tarda en responder" />
       <div class="actions" style="margin-top:10px">
+        <button type="button" id="shot-btn">📸 Forzar captura</button>
         <button type="button" class="secondary" id="note-btn">Agregar nota</button>
         <button type="button" id="finish-manual-btn">Terminar y guardar</button>
       </div>
@@ -247,6 +248,19 @@
         <div>
           <label for="url">URL (opcional si el proyecto ya existe)</label>
           <input id="url" name="url" type="url" placeholder="https://mi-sistema.com" />
+        </div>
+
+        <div>
+          <label for="session">Nombre de la sesión</label>
+          <input id="session" name="session" placeholder="Ej: Alta de cliente" required />
+        </div>
+
+        <div>
+          <label for="view">Tamaño del navegador</label>
+          <select id="view" name="view">
+            <option value="full" selected>Pantalla completa (se detecta)</option>
+            <option value="mobile">Móvil 9:16</option>
+          </select>
         </div>
 
         <div class="full">
@@ -284,6 +298,8 @@
           <button type="submit">Iniciar ejecución</button>
           <button type="button" class="danger" id="stop-btn">Detener ejecución</button>
           <button type="button" class="secondary" id="refresh-btn">Actualizar estado</button>
+          <button type="button" class="secondary" id="zip-btn">⬇ Descargar proyecto (.zip)</button>
+          <button type="button" class="secondary" id="folder-btn">📂 Abrir carpeta de proyectos</button>
         </div>
       </form>
     </section>
@@ -442,6 +458,7 @@
       event.preventDefault();
       const fd = new FormData(form);
       const payload = Object.fromEntries(fd.entries());
+      payload.screen = `${window.screen.availWidth}x${window.screen.availHeight}`;
 
       try {
         await postJson('/api/run', payload);
@@ -495,6 +512,30 @@
       } catch (error) {
         alert(error.message);
       }
+    });
+
+    document.getElementById('shot-btn').addEventListener('click', async () => {
+      try {
+        await postJson('/api/screenshot');
+      } catch (error) {
+        alert(error.message);
+      }
+    });
+
+    document.getElementById('folder-btn').addEventListener('click', async () => {
+      try {
+        await postJson('/api/open-folder');
+      } catch (error) {
+        alert(error.message);
+      }
+    });
+
+    document.getElementById('zip-btn').addEventListener('click', () => {
+      const name = document.getElementById('project').value;
+      const link = document.createElement('a');
+      link.href = `/api/zip?project=${encodeURIComponent(name)}`;
+      link.download = '';
+      link.click();
     });
 
     refreshBtn.addEventListener('click', () => {

@@ -25,7 +25,8 @@
     "cheerio": "^1.1.0",
     "dotenv": "^16.6.1",
     "openai": "^4.104.0",
-    "playwright": "^1.54.2"
+    "playwright": "^1.54.2",
+    "yazl": "^3.3.1"
   },
   "devDependencies": {
     "electron": "^45.7.0",

@@ -16,6 +16,7 @@ function createGate() {
   const waiters = [];
   let inputClosed = false;
   let aborted = false;
+  let waitListener = () => {};
 
   rl.on('line', (line) => {
     const waiter = waiters.shift();
@@ -51,7 +52,9 @@ function createGate() {
     console.log(`[HUMAN_NEEDED] ${kind}: ${reason}`);
     process.stdout.write('\x07');
 
+    waitListener(true);
     const line = await nextLine();
+    waitListener(false);
     if (line === null) {
       const why = aborted ? 'interrumpido por el usuario' : 'no hay entrada interactiva para continuar';
       console.log(`[Human] Se termina la pausa: ${why}.`);
@@ -78,6 +81,10 @@ function createGate() {
   return {
     ask,
     prompt,
+    /** fn(true) al quedar en pausa esperando a la persona; fn(false) al retomar. */
+    onHumanWait(fn) {
+      waitListener = fn;
+    },
     abort() {
       aborted = true;
       waiters.splice(0).forEach((resolve) => resolve(null));

@@ -136,7 +136,7 @@ function renderRun(project, run) {
 
   return `
   <section class="run" id="run-${run.id}">
-    <h2>${run.mode === 'manual' ? `Sesión de uso ${run.id}` : `Actividad ${run.id}`}</h2>
+    <h2>${run.name ? esc(run.name) : run.mode === 'manual' ? `Sesión de uso ${run.id}` : `Actividad ${run.id}`}</h2>
     ${run.prompt ? `<p class="prompt">${run.mode === 'manual' ? esc(run.prompt) : `«${esc(run.prompt)}»`}</p>` : ''}
     <p class="meta">${statusText} · ${esc(fmtDate(run.startedAt))}${run.reason ? ` · ${esc(run.reason)}` : ''}</p>
     ${body || '<p class="meta">Sin pasos documentados todavía.</p>'}
@@ -156,7 +156,7 @@ function buildHtml(project) {
     .join('');
 
   const toc = project.runs
-    .map((r) => `<li><a href="#run-${r.id}">${r.mode === 'manual' ? 'Sesión de uso' : 'Actividad'} ${r.id}${r.prompt ? `: ${esc(r.prompt.length > 90 ? `${r.prompt.slice(0, 90)}…` : r.prompt)}` : ''}</a></li>`)
+    .map((r) => `<li><a href="#run-${r.id}">${r.name ? esc(r.name) : `${r.mode === 'manual' ? 'Sesión de uso' : 'Actividad'} ${r.id}`}${r.prompt ? `: ${esc(r.prompt.length > 90 ? `${r.prompt.slice(0, 90)}…` : r.prompt)}` : ''}</a></li>`)
     .join('');
 
   return `<!doctype html>

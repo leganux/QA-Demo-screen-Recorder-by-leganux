@@ -129,26 +129,37 @@ async function main() {
         ? ''
         : await askUntil(gate, 'Instrucción para el agente (qué debe hacer y documentar): ', { errorText: 'La instrucción no puede estar vacía.' }));
 
+    let sessionName = typeof args.session === 'string' ? args.session.trim() : '';
+    if (!sessionName && interactive) sessionName = (await gate.prompt('Nombre de la sesión (Enter para omitir): ')) || '';
+    const view = String(args.view || '').toLowerCase() === 'mobile' ? 'mobile' : 'full';
+    const screenMatch = /^(\d{3,5})x(\d{3,5})$/.exec(String(args.screen || ''));
+    const screen = screenMatch ? { width: Number(screenMatch[1]), height: Number(screenMatch[2]) } : null;
+
     await saveProject(project);
 
     // 4) Navegador con la sesión del proyecto
     session = await createBrowserSession({
       project,
       viewport: config.viewport,
+      view,
+      screen,
       headless: config.headless,
       clearCache,
       enableBrowserErrorLog: browserErrorLog
     });
+    gate.onHumanWait((waiting) => session.setIdlePause(waiting));
     await session.goto(url);
 
     // 5) Actividades: tras cada una, si hay terminal, se puede dar la siguiente sin cerrar nada.
     while (prompt || mode === 'manual') {
-      currentRun = { id: (project.runs[project.runs.length - 1]?.id || 0) + 1, prompt, mode, startedAt: new Date().toISOString(), status: 'running' };
+      currentRun = { id: (project.runs[project.runs.length - 1]?.id || 0) + 1, name: sessionName, prompt, mode, startedAt: new Date().toISOString(), status: 'running' };
       project.runs.push(currentRun);
       await saveProject(project);
       await generateDocs(project);
       console.log(`\n[App] ▶ ${mode === 'manual' ? 'Sesión manual' : 'Actividad'} ${currentRun.id}${prompt ? `: ${prompt}` : ''}`);
 
+      // Manual: el video se pausa tras 5s sin interacción. Agente: solo mientras espera a la persona.
+      session.setIdlePause(mode === 'manual');
       let result;
       try {
         result =
@@ -184,9 +195,11 @@ async function main() {
 
       if (mode === 'manual' || gate.isAborted() || !interactive) break;
 
+      session.setIdlePause(true);
       const next = await gate.prompt('\nSiguiente instrucción para este proyecto (Enter o q para terminar y guardar): ');
       if (!next || /^(q|quit|salir|exit|terminar)$/i.test(next)) break;
       prompt = next;
+      sessionName = (await gate.prompt('Nombre de la sesión (Enter para omitir): ')) || '';
     }
   } catch (error) {
     console.error(`[App] Error general: ${error.message}`);

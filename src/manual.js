@@ -20,6 +20,8 @@ function pageRecorder() {
   const sensitiveRe = /pass|contrase|pwd|secret|token|cvv|otp|tarjeta|card/i;
   const lastSent = new WeakMap();
   let lastEnterAt = 0;
+  let lastUserInputAt = 0;
+  let lastFocused = null;
 
   const send = (ev) => {
     try {
@@ -99,7 +101,9 @@ function pageRecorder() {
   // Si la persona escribió en un campo y pasa directo a otra cosa, ese texto se registra primero.
   function flushActive() {
     const el = document.activeElement;
-    if (isTextField(el) && lastSent.get(el) !== (el.isContentEditable ? clean(el.innerText) : el.value)) emitField(el);
+    if (!isTextField(el)) return;
+    const value = el.isContentEditable ? clean(el.innerText) : el.value;
+    if (lastSent.has(el) ? lastSent.get(el) !== value : value !== '') emitField(el);
   }
 
   const clickable = (el) =>
@@ -125,8 +129,34 @@ function pageRecorder() {
     true
   );
 
+  const markInput = (e) => {
+    if (e.isTrusted) lastUserInputAt = Date.now();
+  };
+  document.addEventListener('pointerdown', markInput, true);
+  document.addEventListener('keydown', markInput, true);
+  document.addEventListener(
+    'focusin',
+    (e) => {
+      const el = e.target;
+      if (!e.isTrusted || !isTextField(el) || el === lastFocused || Date.now() - lastUserInputAt > 800) return;
+      lastFocused = el;
+      flash(el);
+      send({ type: 'focus', label: fieldLabel(el), selector: selectorOf(el) });
+    },
+    true
+  );
+
   document.addEventListener('change', (e) => e.isTrusted && e.target instanceof Element && emitField(e.target), true);
-  document.addEventListener('focusout', (e) => e.isTrusted && isTextField(e.target) && emitField(e.target), true);
+  document.addEventListener(
+    'focusout',
+    (e) => {
+      const el = e.target;
+      if (!e.isTrusted || !isTextField(el)) return;
+      if (!lastSent.has(el) && !(el.isContentEditable ? clean(el.innerText) : el.value)) return; // entró y salió sin escribir
+      emitField(el);
+    },
+    true
+  );
   document.addEventListener(
     'keydown',
     (e) => {
@@ -168,6 +198,8 @@ function describeEvent(ev) {
       return { title: `Elegir ${quote(ev.value)}`, description: `En la lista ${quote(name)} elegimos ${quote(ev.value)}.` };
     case 'upload':
       return { title: 'Adjuntar archivo', description: `Seleccionamos el archivo ${quote(ev.value)} en ${quote(name)}.` };
+    case 'focus':
+      return { title: `Ir al campo ${quote(name)}`, description: `Nos situamos en el campo ${quote(name)}.` };
     case 'enter':
       return { title: 'Confirmar con Enter', description: `Pulsamos Enter en el campo ${quote(name)} para continuar.` };
     default:
@@ -186,6 +218,8 @@ async function runManualSession({ session, project, gate, run }) {
   let lastStep = null;
   let lastNavigation = { url: '', at: 0 };
   let ending = false;
+  let lastInteractionAt = 0;
+  const seenIssues = new Set();
   const pendingShots = new Set();
   let active = 0;
   const waiting = [];
@@ -262,6 +296,7 @@ async function runManualSession({ session, project, gate, run }) {
       })()
     });
     lastStep = step;
+    lastInteractionAt = Date.now();
     snap(page, step);
     console.log(`[Manual] #${counter} ${title}`);
   }
@@ -269,7 +304,8 @@ async function runManualSession({ session, project, gate, run }) {
   async function recordNavigation(page, url) {
     if (ending || !/^https?:/i.test(url)) return;
     const now = Date.now();
-    if (url === lastNavigation.url && now - lastNavigation.at < 2000) return;
+    // Misma URL: solo cuenta si la persona hizo algo (las recargas automáticas no se documentan).
+    if (url === lastNavigation.url && (now - lastInteractionAt > 5000 || now - lastNavigation.at < 2000)) return;
     lastNavigation = { url, at: now };
     project.lastUrl = url;
 
@@ -300,7 +336,14 @@ async function runManualSession({ session, project, gate, run }) {
 
   // --- errores de consola / red como incidencias de QA ---
   async function collectIssues() {
-    const lines = session.drainIssues().filter((l) => !NOISE_RE.test(l));
+    // Cada error distinto se anota una vez, y sin captura: las capturas son solo por acciones de la persona.
+    const lines = session.drainIssues().filter((l) => {
+      if (NOISE_RE.test(l)) return false;
+      const key = l.replace(/\?\S*/g, '').replace(/\d+/g, '#');
+      if (seenIssues.has(key)) return false;
+      seenIssues.add(key);
+      return true;
+    });
     if (!lines.length) return;
     const page = browserClosed ? null : await session.getPage().catch(() => null);
     const step = addStep({
@@ -313,7 +356,6 @@ async function runManualSession({ session, project, gate, run }) {
       selector: lastStep?.selector || '',
       url: page && !page.isClosed() ? page.url() : lastStep?.url || ''
     });
-    snap(page, step);
     console.warn(`[Manual] ⚠ Incidencia: ${step.error}`);
   }
 
@@ -355,7 +397,13 @@ async function runManualSession({ session, project, gate, run }) {
         const line = await gate.prompt('');
         if (line === null) return 'input_closed';
         if (END_RE.test(line)) return 'user_finished';
-        if (line) {
+        if (line) session.activity?.();
+        if (line === '__SHOT__') {
+          const page = browserClosed ? null : await session.getPage().catch(() => null);
+          const shot = addStep({ type: 'action', status: 'executed', action: 'screenshot', title: 'Captura de pantalla', description: 'Captura tomada manualmente.', screen: lastStep?.screen || '' });
+          snap(page, shot);
+          console.log('[Manual] 📸 Captura manual');
+        } else if (line) {
           const page = browserClosed ? null : await session.getPage().catch(() => null);
           const note = addStep({ type: 'note', status: 'note', title: 'Nota', description: line, screen: lastStep?.screen || '' });
           snap(page, note);
